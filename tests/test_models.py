@@ -1,7 +1,8 @@
 """Тесты конфигурации приложения и ORM-моделей базы данных."""
 
-from datetime import datetime, timezone
 import uuid
+from datetime import UTC, datetime
+
 import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -65,7 +66,7 @@ async def test_create_keyword_and_unique_word(db_session: AsyncSession):
 
 async def test_news_item_uuid_and_deduplication(db_session: AsyncSession):
     """Проверка автогенерации UUID и защиты от дублей по content_hash."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     news = NewsItem(
         content_hash="a" * 64,
         title="Вышел FastAPI 0.165",
@@ -105,7 +106,7 @@ async def test_post_relationship_and_default_status(db_session: AsyncSession):
         title="Релиз Python 3.13",
         summary="Обзор новых возможностей",
         source="@python_news",
-        published_at=datetime.now(timezone.utc),
+        published_at=datetime.now(UTC),
         raw_text="Исходный текст поста из Telegram",
     )
     db_session.add(news)

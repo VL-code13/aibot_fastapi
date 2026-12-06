@@ -1,0 +1,215 @@
+"""Маршруты REST API для управления источниками, ключевыми словами и мониторинга постов."""
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.api.schemas import (
+    KeywordCreate,
+    KeywordOut,
+    NewsItemOut,
+    PostOut,
+    SourceCreate,
+    SourceOut,
+    SourceUpdate,
+)
+from app.database import get_db
+from app.models import Keyword, NewsItem, Post, PostStatus, Source
+
+router = APIRouter(prefix="/api")
+
+
+@router.get(
+    "/sources/",
+    response_model=list[SourceOut],
+    summary="Получить список всех источников",
+    tags=["Sources"],
+)
+async def list_sources(db: AsyncSession = Depends(get_db)) -> list[Source]:
+    """Возвращает полный список настроенных сайтов и Telegram-каналов."""
+    result = await db.execute(select(Source).order_by(Source.id))
+    return list(result.scalars().all())
+
+
+@router.post(
+    "/sources/",
+    response_model=SourceOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Добавить новый источник новостей",
+    tags=["Sources"],
+)
+async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db)) -> Source:
+    """Создаёт новый источник (сайт или Telegram-канал) с проверкой уникальности URL."""
+    source = Source(**payload.model_dump())
+    db.add(source)
+    try:
+        await db.commit()
+        await db.refresh(source)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Источник с таким URL или username уже существует",
+        )
+    return source
+
+
+@router.patch(
+    "/sources/{source_id}",
+    response_model=SourceOut,
+    summary="Обновить параметры источника",
+    tags=["Sources"],
+)
+async def update_source(
+    source_id: int,
+    payload: SourceUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> Source:
+    """Частично обновляет имя, URL или статус активности источника по его ID."""
+    source = await db.get(Source, source_id)
+    if not source:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Источник не найден")
+
+    for field, value in payload.model_dump(exclude_unset=True).items():
+        setattr(source, field, value)
+
+    try:
+        await db.commit()
+        await db.refresh(source)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Источник с таким URL или username уже существует",
+        )
+    return source
+
+
+@router.delete(
+    "/sources/{source_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Удалить источник новостей",
+    tags=["Sources"],
+)
+async def delete_source(source_id: int, db: AsyncSession = Depends(get_db)) -> None:
+    """Удаляет источник новостей из базы данных по его ID."""
+    source = await db.get(Source, source_id)
+    if not source:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Источник не найден")
+
+    await db.delete(source)
+    await db.commit()
+
+
+@router.get(
+    "/keywords/",
+    response_model=list[KeywordOut],
+    summary="Получить список ключевых слов",
+    tags=["Keywords"],
+)
+async def list_keywords(db: AsyncSession = Depends(get_db)) -> list[Keyword]:
+    """Возвращает все ключевые слова, используемые для фильтрации новостей."""
+    result = await db.execute(select(Keyword).order_by(Keyword.id))
+    return list(result.scalars().all())
+
+
+@router.post(
+    "/keywords/",
+    response_model=KeywordOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Добавить ключевое слово",
+    tags=["Keywords"],
+)
+async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_db)) -> Keyword:
+    """Нормализует ключевое слово в нижний регистр и сохраняет в базу данных."""
+    normalized_word = payload.word.strip().lower()
+    if not normalized_word:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ключевое слово не может состоять только из пробелов",
+        )
+
+    kw = Keyword(word=normalized_word)
+    db.add(kw)
+    try:
+        await db.commit()
+        await db.refresh(kw)
+    except IntegrityError:
+        await db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Такое ключевое слово уже добавлено",
+        )
+    return kw
+
+
+@router.delete(
+    "/keywords/{keyword_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Удалить ключевое слово",
+    tags=["Keywords"],
+)
+async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) -> None:
+    """Удаляет ключевое слово из фильтра по его ID."""
+    kw = await db.get(Keyword, keyword_id)
+    if not kw:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Ключевое слово не найдено"
+        )
+
+    await db.delete(kw)
+    await db.commit()
+
+
+@router.get(
+    "/news/",
+    response_model=list[NewsItemOut],
+    summary="Получить собранные новости",
+    tags=["News & Posts"],
+)
+async def list_news(
+    limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
+    db: AsyncSession = Depends(get_db),
+) -> list[NewsItem]:
+    """Возвращает последние собранные новости, отсортированные по дате публикации."""
+    result = await db.execute(select(NewsItem).order_by(NewsItem.published_at.desc()).limit(limit))
+    return list(result.scalars().all())
+
+
+@router.get(
+    "/posts/",
+    response_model=list[PostOut],
+    summary="Получить историю сгенерированных постов",
+    tags=["News & Posts"],
+)
+async def list_posts(
+    status_filter: PostStatus | None = Query(
+        default=None, alias="status", description="Фильтр по статусу поста"
+    ),
+    limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
+    db: AsyncSession = Depends(get_db),
+) -> list[Post]:
+    """Возвращает историю сгенерированных постов с возможностью фильтрации по статусу."""
+    query = select(Post).order_by(Post.id.desc()).limit(limit)
+    if status_filter is not None:
+        query = query.where(Post.status == status_filter)
+    result = await db.execute(query)
+    return list(result.scalars().all())
+
+
+@router.get(
+    "/posts/errors",
+    response_model=list[PostOut],
+    summary="Получить логи ошибок генерации и публикации",
+    tags=["News & Posts"],
+)
+async def list_failed_posts(
+    limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
+    db: AsyncSession = Depends(get_db),
+) -> list[Post]:
+    """Возвращает список постов со статусом FAILED и текстом возникших ошибок."""
+    result = await db.execute(
+        select(Post).where(Post.status == PostStatus.FAILED).order_by(Post.id.desc()).limit(limit)
+    )
+    return list(result.scalars().all())

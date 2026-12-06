@@ -3,19 +3,21 @@
 import enum
 import uuid
 from datetime import datetime
+
 from sqlalchemy import Boolean, DateTime, Enum, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
+
 from app.database import Base
 
 
-class SourceType(str, enum.Enum):
+class SourceType(enum.StrEnum):
     """Типы поддерживаемых источников новостей."""
 
     SITE = "site"
     TG = "tg"
 
 
-class PostStatus(str, enum.Enum):
+class PostStatus(enum.StrEnum):
     """Жизненный цикл сгенерированного поста."""
 
     NEW = "new"
@@ -50,9 +52,7 @@ class NewsItem(Base):
 
     __tablename__ = "news_items"
 
-    id: Mapped[str] = mapped_column(
-        String(36), primary_key=True, default=lambda: str(uuid.uuid4())
-    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     content_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
     title: Mapped[str] = mapped_column(String(500), nullable=False)
     url: Mapped[str | None] = mapped_column(String(1024), nullable=True)
@@ -60,9 +60,7 @@ class NewsItem(Base):
     source: Mapped[str] = mapped_column(String(255), nullable=False)
     published_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     raw_text: Mapped[str | None] = mapped_column(Text, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), server_default=func.now()
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     posts: Mapped[list["Post"]] = relationship("Post", back_populates="news_item")
 

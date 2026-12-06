@@ -1,35 +1,45 @@
-.PHONY: run db-up db-down db-logs requirements
+.PHONY: run db-up up down logs build requirements format lint test check
 
-# Запуск FastAPI в режиме разработки
+# Локальный запуск FastAPI (вне Docker)
 run:
 	uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
-# Поднятие PostgreSQL и Redis в Docker
+# Поднять только БД и Redis для локальной разработки
 db-up:
-	docker run -d --name aibot-postgres -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=aibot -p 5432:5432 postgres:16-alpine
-	docker run -d --name aibot-redis -p 6379:6379 redis:7-alpine
+	docker compose up -d db redis
 
-# Остановка и удаление контейнеров БД и Redis
-db-down:
-	docker stop aibot-postgres aibot-redis || true
-	docker rm aibot-postgres aibot-redis || true
+# Собрать и поднять весь стек (API + БД + Redis + Celery Worker + Beat)
+up:
+	docker compose up -d --build
 
-# Просмотр логов контейнеров
-db-logs:
-	docker logs -f aibot-postgres
+# Остановить весь стек
+down:
+	docker compose down
 
-# Экспорт зависимостей из uv в requirements.txt (требуется по структуре ТЗ)
-requirements:
-	uv export --no-hashes -o requirements.txt
+# Логи всех сервисов
+logs:
+	docker compose logs -f
 
-# Сборка Docker-образа приложения
+# Сборка Docker-образа
 build:
 	docker build -t aibot-fastapi:latest .
 
-# Проверка запуска контейнера (в сети host для доступа к локальным Postgres и Redis)
-docker-run:
-	docker run --rm -p 8000:8000 --env-file .env --network host aibot-fastapi:latest
+# Экспорт зависимостей в requirements.txt
+requirements:
+	uv export --no-hashes -o requirements.txt
+
+# Автоисправление форматирования, импортов и пустых строк через ruff
+format:
+	uv run ruff check --fix app tests
+	uv run ruff format app tests
+
+# Проверка стиля кода и docstrings через flake8
+lint:
+	uv run flake8 app tests
 
 # Запуск тестов через pytest
 test:
 	uv run pytest -v
+
+# Полная проверка перед коммитом: форматирование + линтер + тесты
+check: format lint test
