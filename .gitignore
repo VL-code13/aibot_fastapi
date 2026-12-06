@@ -1,13 +1,93 @@
-# Python-generated files
-__pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
+# ==========================================
+# 1. Секреты, конфиги и сессии Telegram/AI
+# ==========================================
 .env
+.env.*
+!.env.example
 *.session
 *.session-journal
+*.pem
+*.key
+secrets/
+
+# ==========================================
+# 2. Виртуальные окружения и менеджеры (uv)
+# ==========================================
+.venv/
+venv/
+env/
+ENV/
+.python-version
+# Примечание: pyproject.toml и uv.lock ДОЛЖНЫ оставаться в Git!
+
+# ==========================================
+# 3. Кэш и артефакты компиляции Python
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# ==========================================
+# 4. Базы данных и брокеры (локальный мусор)
+# ==========================================
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite3-journal
+dump.rdb
+celerybeat-schedule
+celerybeat-schedule.*
+celerybeat.pid
+
+# ==========================================
+# 5. Тестирование, линтеры и проверка типов
+# ==========================================
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.ruff_cache/
+
+# ==========================================
+# 6. Логи и временные файлы разработки
+# ==========================================
+*.log
+logs/
+tmp/
+temp/
+*.bak
+*.swp
+*~
+
+# ==========================================
+# 7. IDE, редакторы и ОС (Windows / WSL / macOS)
+# ==========================================
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+Zone.Identifier
+*:Zone.Identifier

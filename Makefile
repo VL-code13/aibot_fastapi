@@ -21,3 +21,11 @@ db-logs:
 # Экспорт зависимостей из uv в requirements.txt (требуется по структуре ТЗ)
 requirements:
 	uv export --no-hashes -o requirements.txt
+
+# Сборка Docker-образа приложения
+build:
+	docker build -t aibot-fastapi:latest .
+
+# Проверка запуска контейнера (в сети host для доступа к локальным Postgres и Redis)
+docker-run:
+	docker run --rm -p 8000:8000 --env-file .env --network host aibot-fastapi:latest
