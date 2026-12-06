@@ -29,3 +29,7 @@ build:
 # Проверка запуска контейнера (в сети host для доступа к локальным Postgres и Redis)
 docker-run:
 	docker run --rm -p 8000:8000 --env-file .env --network host aibot-fastapi:latest
+
+# Запуск тестов через pytest
+test:
+	uv run pytest -v
