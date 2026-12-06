@@ -1,0 +1,31 @@
+[project]
+name = "aibot-fastapi"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "VL-code13", email = "v79260574744@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "beautifulsoup4>=4.15.0",
+    "celery[redis]>=5.7.0",
+    "fastapi>=0.165.2",
+    "feedparser>=6.0.14",
+    "httpx>=0.29.0",
+    "openai>=3.65.0",
+    "psycopg2-binary>=2.9.13",
+    "pydantic-settings>=2.16.4",
+    "sqlalchemy>=2.1.10",
+    "telethon>=1.46.0",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+aibot-fastapi = "aibot_fastapi:main"
+
+[build-system]
+requires = ["uv_build>=0.13.9,<0.14.0"]
+build-backend = "uv_build"
