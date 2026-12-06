@@ -1,21 +1,22 @@
-"""Модуль конфигурации приложения на базе pydantic-settings.
-
-Считывает и валидирует переменные окружения из файла `.env`
-для подключения к PostgreSQL, Redis, OpenAI API и Telegram API.
-"""
+"""Конфигурация приложения на базе pydantic-settings."""
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Основные настройки сервиса AI-генератора постов."""
+    """Основные настройки подключения к БД, брокеру задач, OpenAI и Telegram."""
 
+    # База данных и брокер
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/aibot"
     REDIS_URL: str = "redis://localhost:6379/0"
 
+    # OpenAI
     OPENAI_API_KEY: str = "sk-placeholder"
     OPENAI_MODEL: str = "gpt-4o-mini"
+    OPENAI_TEMPERATURE: float = 0.7
+    OPENAI_MAX_TOKENS: int = 600
 
+    # Telegram (Telethon)
     TG_API_ID: int = 123456
     TG_API_HASH: str = "placeholder_hash"
     TG_SESSION_NAME: str = "aibot_session"

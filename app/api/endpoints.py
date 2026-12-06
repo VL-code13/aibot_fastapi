@@ -1,11 +1,14 @@
 """Маршруты REST API для управления источниками, ключевыми словами и мониторинга постов."""
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.generator import generate_post_for_news
+from app.ai.openai_client import OpenAIGeneratorClient
 from app.api.schemas import (
+    GenerateRequest,
     KeywordCreate,
     KeywordOut,
     NewsItemOut,
@@ -20,6 +23,12 @@ from app.models import Keyword, NewsItem, Post, PostStatus, Source
 router = APIRouter(prefix="/api")
 
 
+def get_ai_client() -> OpenAIGeneratorClient:
+    """Фабрика зависимости для внедрения клиента OpenAI в эндпоинты."""
+    return OpenAIGeneratorClient()
+
+
+# --- Управление источниками (/api/sources/) ---
 @router.get(
     "/sources/",
     response_model=list[SourceOut],
@@ -102,6 +111,7 @@ async def delete_source(source_id: int, db: AsyncSession = Depends(get_db)) -> N
     await db.commit()
 
 
+# --- Управление ключевыми словами (/api/keywords/) ---
 @router.get(
     "/keywords/",
     response_model=list[KeywordOut],
@@ -162,6 +172,7 @@ async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) ->
     await db.commit()
 
 
+# --- Просмотр новостей, истории постов и ручная генерация ---
 @router.get(
     "/news/",
     response_model=list[NewsItemOut],
@@ -213,3 +224,43 @@ async def list_failed_posts(
         select(Post).where(Post.status == PostStatus.FAILED).order_by(Post.id.desc()).limit(limit)
     )
     return list(result.scalars().all())
+
+
+@router.post(
+    "/generate/",
+    response_model=PostOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Сгенерировать пост для новости вручную через AI",
+    tags=["Generation"],
+)
+async def generate_post_manually(
+    payload: GenerateRequest = Body(default_factory=GenerateRequest),
+    db: AsyncSession = Depends(get_db),
+    ai_client: OpenAIGeneratorClient = Depends(get_ai_client),
+) -> Post:
+    """Генерирует Telegram-пост по указанному news_id или по последней свежей новости."""
+    if payload.news_id:
+        news = await db.get(NewsItem, payload.news_id)
+    else:
+        subquery = select(Post.news_id)
+        result = await db.execute(
+            select(NewsItem)
+            .where(NewsItem.id.not_in(subquery))
+            .order_by(NewsItem.published_at.desc())
+            .limit(1)
+        )
+        news = result.scalar_one_or_none()
+
+    if not news:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Подходящая новость для генерации не найдена",
+        )
+
+    post = await generate_post_for_news(db=db, news=news, ai_client=ai_client)
+    if post.status == PostStatus.FAILED:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=post.error_message or "Ошибка генерации поста через AI",
+        )
+    return post

@@ -81,3 +81,12 @@ class PostOut(BaseModel):
     error_message: str | None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class GenerateRequest(BaseModel):
+    """Схема запроса на ручную генерацию поста через AI."""
+
+    news_id: str | None = Field(
+        default=None,
+        description="ID новости из БД (если не указан — берётся последняя необработанная новость)",
+    )
