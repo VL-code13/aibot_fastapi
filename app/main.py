@@ -7,7 +7,12 @@ from fastapi import FastAPI
 
 from app import models  # noqa: F401 — гарантируем регистрацию всех моделей в Base.metadata
 from app.api.endpoints import router as api_router
+from app.config import settings
 from app.database import Base, engine
+from app.logging_config import setup_logging
+
+# Инициализируем логирование до создания приложения
+setup_logging(debug=settings.DEBUG)
 
 
 @asynccontextmanager

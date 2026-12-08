@@ -8,12 +8,6 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = (
-    "Ты — опытный редактор технологического Telegram-канала. "
-    "Сделай краткое, интересное описание новости для Telegram-канала, "
-    "добавь emoji, call to action. Пиши живым, лаконичным языком без воды."
-)
-
 
 class AIGenerationError(Exception):
     """Исключение при сбое обращения к API нейросети (лимиты, сеть, ошибка сервера)."""
@@ -37,12 +31,16 @@ class OpenAIGeneratorClient:
             response = await self.client.chat.completions.create(
                 model=self.model,
                 messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": settings.AI_SYSTEM_PROMPT},
                     {"role": "user", "content": source_text},
                 ],
                 temperature=settings.OPENAI_TEMPERATURE,
                 max_tokens=settings.OPENAI_MAX_TOKENS,
             )
+        # Оборачиваем специфичные исключения SDK OpenAI в
+        # доменное AIGenerationError,
+        # чтобы вызывающий сервис (generator.py / FastAPI / Celery) не зависел
+        # от деталей API провайдера.
         except RateLimitError as exc:
             logger.warning("Превышен лимит запросов OpenAI API: %s", exc)
             raise AIGenerationError(f"OpenAI rate limit exceeded: {exc}") from exc

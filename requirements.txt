@@ -26,6 +26,8 @@ billiard==4.3.2
     # via celery
 celery==5.7.0
     # via aibot-fastapi
+celery-types==0.26.0
+    # via aibot-fastapi
 certifi==2026.11.20
     # via
     #   httpcore
@@ -170,6 +172,7 @@ typing-extensions==4.16.0
     #   alembic
     #   anyio
     #   beautifulsoup4
+    #   celery-types
     #   click-repl
     #   fastapi
     #   httpx2
