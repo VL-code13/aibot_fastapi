@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     """Основные настройки подключения к БД, брокеру задач, OpenAI и Telegram."""
 
+    ALLOWED_LANGUAGES: list[str] = ["ru", "en"]
+
     # База данных и брокер
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/aibot"
     REDIS_URL: str = "redis://localhost:6379/0"

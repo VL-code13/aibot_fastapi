@@ -6,9 +6,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon import TelegramClient
 
+from app.config import settings  # <-- ДОБАВЛЕНО
 from app.models import Keyword, NewsItem, Source, SourceType
 from app.telegram.bot import create_telegram_client
-from app.utils import compute_content_hash, matches_keywords
+from app.utils import compute_content_hash, matches_keywords, matches_language  # <-- ИЗМЕНЕНО
 
 
 def _extract_title(text: str, max_len: int = 120) -> str:
@@ -60,6 +61,10 @@ async def parse_telegram_sources(
                 raw_text = (getattr(message, "message", None) or "").strip()
                 if not raw_text:
                     continue  # Пропускаем пустые сообщения
+
+                # <-- ДОБАВЛЕНО: фильтрация по разрешённым языкам
+                if not matches_language(raw_text, settings.ALLOWED_LANGUAGES):
+                    continue
 
                 if not matches_keywords(raw_text, keywords):
                     continue  # Пропускаем сообщения, не содержащие ключевых слов

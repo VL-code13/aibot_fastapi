@@ -4,6 +4,49 @@ import hashlib
 import re
 from html import unescape
 
+from langdetect import DetectorFactory, LangDetectException, detect
+
+# Фиксируем seed для детерминированного определения языка
+DetectorFactory.seed = 0
+
+
+def detect_language(text: str, hint_lang: str | None = None) -> str | None:
+    """Определяет ISO 639-1 код языка ('ru', 'en' и др.) по метаданным или тексту."""
+    if hint_lang:
+        normalized = hint_lang.strip().lower().split("-")[0]
+        if normalized:
+            return normalized
+
+    cleaned = text.strip()
+    if len(cleaned) < 20:
+        return None
+
+    try:
+        return detect(cleaned).lower()
+    except LangDetectException:
+        return None
+
+
+def matches_language(
+    text: str,
+    allowed_languages: list[str],
+    hint_lang: str | None = None,
+) -> bool:
+    """Проверяет, входит ли язык новости в список разрешённых.
+
+    Если список allowed_languages пуст или язык не удалось определить на коротком тексте,
+    возвращает True, чтобы не терять релевантные новости.
+    """
+    if not allowed_languages:
+        return True
+
+    detected = detect_language(text, hint_lang=hint_lang)
+    if detected is None:
+        return True
+
+    allowed_set = {lang.strip().lower() for lang in allowed_languages if lang.strip()}
+    return detected in allowed_set
+
 
 def clean_html(raw_html: str) -> str:
     """Удаляет HTML-теги, декодирует спецсимволы и нормализует пробелы."""

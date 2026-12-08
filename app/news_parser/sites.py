@@ -9,8 +9,9 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models import Keyword, NewsItem, Source, SourceType
-from app.utils import clean_html, compute_content_hash, matches_keywords
+from app.utils import clean_html, compute_content_hash, matches_keywords, matches_language
 
 
 def _parse_published_date(entry: dict) -> datetime:
@@ -50,6 +51,8 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
 
     for source in sources:
         feed = await fetch_rss_feed(source.url)
+        feed_lang = feed.feed.get("language")
+
         for entry in feed.entries:
             title = clean_html(entry.get("title", ""))
             if not title:
@@ -59,6 +62,12 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
             raw_summary = entry.get("summary") or entry.get("description") or title
             summary = clean_html(raw_summary)
 
+            full_text = f"{title} {summary}"
+            entry_lang = entry.get("language") or feed_lang
+
+            if not matches_language(full_text, settings.ALLOWED_LANGUAGES, hint_lang=entry_lang):
+                continue  # Пропускаем новости на неподходящем языке
+
             if not matches_keywords(f"{title} {summary}", keywords):
                 continue  # Пропускаем записи, не содержащие ключевых слов
 
@@ -66,6 +75,7 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
             exists = await db.execute(
                 select(NewsItem.id).where(NewsItem.content_hash == content_hash)
             )
+
             if exists.scalar_one_or_none() is not None:
                 continue  # Пропускаем дубликаты
 
