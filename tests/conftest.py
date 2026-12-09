@@ -37,7 +37,11 @@ async def client(db_session: AsyncSession) -> AsyncGenerator[AsyncClient, None]:
     """Создаёт асинхронный HTTP-клиент FastAPI с подменой сессии БД на тестовую."""
 
     async def _override_get_db() -> AsyncGenerator[AsyncSession, None]:
-        yield db_session
+        try:
+            yield db_session
+        except Exception:
+            await db_session.rollback()
+            raise
 
     app.dependency_overrides[get_db] = _override_get_db
     transport = ASGITransport(app=app)

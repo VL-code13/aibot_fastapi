@@ -3,7 +3,9 @@
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
 
 from app import models  # noqa: F401 — гарантируем регистрацию всех моделей в Base.metadata
 from app.api.endpoints import router as api_router
@@ -30,5 +32,15 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+
+@app.exception_handler(IntegrityError)
+async def integrity_error_handler(_request: Request, _exc: IntegrityError) -> JSONResponse:
+    """Преобразует ошибки уникальности БД в безопасный ответ HTTP 400."""
+    return JSONResponse(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        content={"detail": "Запись с такими уникальными параметрами уже существует"},
+    )
+
 
 app.include_router(api_router)

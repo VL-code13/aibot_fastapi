@@ -20,6 +20,10 @@ class Base(DeclarativeBase):
 
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
-    """Генератор асинхронной сессии базы данных для внедрения через FastAPI Depends."""
+    """Предоставляет асинхронную сессию БД с гарантированным откатом при ошибке."""
     async with AsyncSessionLocal() as session:
-        yield session
+        try:
+            yield session
+        except Exception:
+            await session.rollback()
+            raise

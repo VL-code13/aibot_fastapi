@@ -2,10 +2,9 @@
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.generator import generate_post_for_news
+from app.ai.generator import generate_post_for_news, get_news_for_generation
 from app.ai.openai_client import OpenAIGeneratorClient
 from app.api.schemas import (
     GenerateRequest,
@@ -53,16 +52,8 @@ async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db
     """Создаёт источник новостей с проверкой уникальности на уровне БД."""
     source = Source(**payload.model_dump())
     db.add(source)
-    try:
-        await db.commit()
-        await db.refresh(source)
-    except IntegrityError:
-        # Откатываем сессию при нарушении UNIQUE-ограничения и возвращаем 400 Bad Request.
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Источник с таким URL или username уже существует",
-        ) from None
+    await db.commit()
+    await db.refresh(source)
     return source
 
 
@@ -86,15 +77,8 @@ async def update_source(
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(source, field, value)
 
-    try:
-        await db.commit()
-        await db.refresh(source)
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Источник с таким URL или username уже существует",
-        ) from None
+    await db.commit()
+    await db.refresh(source)
     return source
 
 
@@ -145,15 +129,8 @@ async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_
 
     kw = Keyword(word=normalized_word)
     db.add(kw)
-    try:
-        await db.commit()
-        await db.refresh(kw)
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Такое ключевое слово уже добавлено",
-        ) from None
+    await db.commit()
+    await db.refresh(kw)
     return kw
 
 
@@ -243,19 +220,7 @@ async def generate_post_manually(
     ai_client: OpenAIGeneratorClient = Depends(get_ai_client),
 ) -> Post:
     """Синхронный запуск сервисного слоя генерации по news_id или для последней необработанной."""
-    if payload.news_id:
-        news = await db.get(NewsItem, payload.news_id)
-    else:
-        # Подзапрос (Anti-Join) выбирает самую свежую новость, для которой ещё нет записей в posts.
-        subquery = select(Post.news_id)
-        result = await db.execute(
-            select(NewsItem)
-            .where(NewsItem.id.not_in(subquery))
-            .order_by(NewsItem.published_at.desc())
-            .limit(1)
-        )
-        news = result.scalar_one_or_none()
-
+    news = await get_news_for_generation(db=db, news_id=payload.news_id)
     if not news:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

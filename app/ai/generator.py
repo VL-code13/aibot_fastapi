@@ -1,5 +1,6 @@
 """Сервис генерации постов для Telegram на основе собранных новостей."""
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.openai_client import AIGenerationError, OpenAIGeneratorClient
@@ -17,6 +18,21 @@ def build_news_prompt_input(news: NewsItem) -> str:
     if news.url:
         parts.append(f"Ссылка на источник: {news.url.strip()}")
     return "\n\n".join(parts)
+
+
+async def get_news_for_generation(db: AsyncSession, news_id: str | None = None) -> NewsItem | None:
+    """Возвращает новость по ID или самую свежую необработанную новость."""
+    if news_id is not None:
+        return await db.get(NewsItem, news_id)
+
+    processed_subquery = select(Post.news_id)
+    result = await db.execute(
+        select(NewsItem)
+        .where(NewsItem.id.not_in(processed_subquery))
+        .order_by(NewsItem.published_at.desc())
+        .limit(1)
+    )
+    return result.scalar_one_or_none()
 
 
 async def generate_post_for_news(
