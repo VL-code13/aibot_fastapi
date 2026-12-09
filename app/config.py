@@ -66,6 +66,18 @@ class Settings(BaseSettings):
             )
         return v
 
+    @field_validator("ALLOWED_LANGUAGES", mode="before")
+    @classmethod
+    def parse_allowed_languages(cls, v: str | list[str]) -> list[str]:
+        """Позволяет задавать языки в .env и как JSON-список, и через запятую (ru,en)."""
+        if isinstance(v, str):
+            v = v.strip()
+            if not v:
+                return []
+            if not v.startswith("["):
+                return [lang.strip().lower() for lang in v.split(",") if lang.strip()]
+        return v
+
     @property
     def DEBUG(self) -> bool:
         """Вычисляет булев флаг отладки из LOG_LEVEL для совместимости с setup_logging()."""
@@ -101,6 +113,7 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        env_ignore_empty=True,
     )
 
 
