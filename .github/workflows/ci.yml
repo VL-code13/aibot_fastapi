@@ -1,0 +1,58 @@
+name: CI — Linters & Tests
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "ci/**"
+      - "refactor/**"
+  pull_request:
+    branches:
+      - main
+
+# Отменяем устаревший прогон в той же ветке при новом push
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-tests:
+    name: Ruff, Flake8 & Pytest (Python 3.12)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Клонирование репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка uv и Python 3.12 с кэшированием
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Установка зависимостей проекта (включая dev)
+        run: uv sync --frozen --dev
+
+      - name: Проверка форматирования и правил Ruff
+        run: |
+          uv run ruff check app tests
+          uv run ruff format --check app tests
+
+      - name: Проверка стиля PEP 8 и docstrings (Flake8)
+        run: uv run flake8 app tests
+
+      - name: Запуск тестов (Pytest)
+        env:
+          # Тестовые заглушки для pydantic-settings при импорте app.config
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: aibot_test
+          RABBITMQ_USER: aibot_user
+          RABBITMQ_PASSWORD: test_password
+          OPENAI_API_KEY: sk-test-placeholder
+          TG_API_ID: "123456"
+          TG_API_HASH: test_hash_placeholder
+          TG_TARGET_CHANNEL: "@test_channel"
+        run: uv run pytest -v
