@@ -6,12 +6,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from telethon.errors import RPCError
 
 from app.models import NewsItem, Post, PostStatus
-from app.tasks import collect_news_task, generate_post_task, publish_post_task
+from app.tasks import (
+    collect_sites_task,
+    collect_telegram_task,
+    generate_post_task,
+    publish_post_task,
+)
 from app.telegram.publisher import publish_post_to_telegram
 
 
 class FakePublisherClient:
-    """Имитация клиента Telethon для тестирования отправки сообщений."""
+    """Имитация клиента Telethon (Stub/Fake) для тестирования без реальной сети."""
 
     def __init__(self, fail: bool = False) -> None:
         self.sent_messages: list[tuple[str, str]] = []
@@ -24,8 +29,8 @@ class FakePublisherClient:
         self.sent_messages.append((entity, text))
 
 
-async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession):
-    """Проверка публикации, защиты от дублирующей отправки и обработки ошибок Telegram."""
+async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession) -> None:
+    """Проверка публикации, защиты от дублирующей отправки (идемпотентности) и ошибок API."""
     news = NewsItem(
         content_hash="f" * 64,
         title="Релиз Celery 5.5",
@@ -45,7 +50,7 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession):
     db_session.add(post)
     await db_session.commit()
 
-    # 1. Успешная публикация
+    # 1. Успешная публикация: статус переходит в PUBLISHED, фиксируется время.
     tg_client = FakePublisherClient()
     published = await publish_post_to_telegram(
         db=db_session,
@@ -57,7 +62,7 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession):
     assert published.published_at is not None
     assert tg_client.sent_messages == [("@test_channel", post.generated_text)]
 
-    # 2. Повторный вызов для уже опубликованного поста не отправляет дубль
+    # 2. Повторный вызов (имитация ретрая при task_acks_late=True) не отправляет дубль.
     await publish_post_to_telegram(
         db=db_session,
         post=published,
@@ -66,7 +71,7 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession):
     )
     assert len(tg_client.sent_messages) == 1
 
-    # 3. Ошибка Telegram API -> статус FAILED и заполненный error_message
+    # 3. Ошибка Telegram API -> статус FAILED и сохранение причины в error_message.
     broken_post = Post(
         news_id=news.id,
         generated_text="Пост для проверки ошибки",
@@ -87,33 +92,59 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession):
     assert "CHAT_WRITE_FORBIDDEN" in failed.error_message
 
 
-def test_celery_tasks_pipeline_chaining(monkeypatch):
-    """Проверка цепочки постановки задач: сбор -> генерация -> публикация."""
-    queued_generate: list[str] = []
-    queued_publish: list[int] = []
+def test_celery_tasks_pipeline_chaining(monkeypatch) -> None:
+    """Проверка раздельного сбора и построения цепочек chain(generate -> publish)."""
+    scheduled_pipelines: list[tuple[tuple, bool]] = []
 
-    async def _fake_collect() -> list[str]:
-        return ["news-uuid-1", "news-uuid-2"]
+    class FakeChain:
+        """Заглушка для celery.chain: фиксирует состав шагов и факт вызова apply_async()."""
+
+        def __init__(self, *tasks) -> None:
+            self.tasks = tasks
+
+        def apply_async(self) -> None:
+            scheduled_pipelines.append((self.tasks, True))
+
+    async def _fake_collect_sites() -> list[str]:
+        return ["site-uuid-1", "site-uuid-2"]
+
+    async def _fake_collect_tg() -> list[str]:
+        return ["tg-uuid-1"]
 
     async def _fake_generate(news_id: str) -> int | None:
-        return 101 if news_id == "news-uuid-1" else None
+        return 101 if news_id == "site-uuid-1" else None
 
-    async def _fake_publish(post_id: int) -> str:
-        return "published"
+    async def _fake_publish(post_id: int | None) -> dict[str, int | str | None]:
+        if post_id is None:
+            return {"post_id": None, "status": "skipped"}
+        return {"post_id": post_id, "status": "published"}
 
-    monkeypatch.setattr("app.tasks._run_collect_news", _fake_collect)
+    # Подменяем внутренние async-обработчики БД и конструктор цепочек chain.
+    monkeypatch.setattr("app.tasks._run_collect_sites", _fake_collect_sites)
+    monkeypatch.setattr("app.tasks._run_collect_telegram", _fake_collect_tg)
     monkeypatch.setattr("app.tasks._run_generate_post", _fake_generate)
     monkeypatch.setattr("app.tasks._run_publish_post", _fake_publish)
-    monkeypatch.setattr(generate_post_task, "delay", queued_generate.append)
-    monkeypatch.setattr(publish_post_task, "delay", queued_publish.append)
+    monkeypatch.setattr("app.tasks.chain", FakeChain)
 
-    collect_res = collect_news_task()
-    assert collect_res == {"collected": 2}
-    assert queued_generate == ["news-uuid-1", "news-uuid-2"]
+    # 1. Сбор сайтов (очередь default) ставит 2 цепочки в брокер.
+    sites_res = collect_sites_task()
+    assert sites_res == ["site-uuid-1", "site-uuid-2"]
+    assert len(scheduled_pipelines) == 2
 
-    gen_res = generate_post_task("news-uuid-1")
-    assert gen_res == {"news_id": "news-uuid-1", "post_id": 101}
-    assert queued_publish == [101]
+    # 2. Сбор Telegram (очередь collect_telegram) ставит ещё 1 цепочку.
+    tg_res = collect_telegram_task()
+    assert tg_res == ["tg-uuid-1"]
+    assert len(scheduled_pipelines) == 3
 
-    pub_res = publish_post_task(101)
-    assert pub_res == {"post_id": 101, "status": "published"}
+    # Проверяем, что каждая цепочка состоит ровно из двух шагов: generate -> publish.
+    first_chain_tasks, was_dispatched = scheduled_pipelines[0]
+    assert was_dispatched is True
+    assert first_chain_tasks[0].task == "app.tasks.generate_post_task"
+    assert first_chain_tasks[0].args == ("site-uuid-1",)
+    assert first_chain_tasks[1].task == "app.tasks.publish_post_task"
+
+    # 3. Проверяем контракт передачи данных между этапами цепочки.
+    assert generate_post_task("site-uuid-1") == 101
+    assert generate_post_task("site-uuid-2") is None
+    assert publish_post_task(101) == {"post_id": 101, "status": "published"}
+    assert publish_post_task(None) == {"post_id": None, "status": "skipped"}

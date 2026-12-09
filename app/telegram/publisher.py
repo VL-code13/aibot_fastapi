@@ -21,6 +21,8 @@ async def publish_post_to_telegram(
     target_channel: str | None = None,
 ) -> Post:
     """Публикует пост в Telegram-канал и обновляет его статус в базе данных."""
+    # Защита от повторной отправки при повторной доставке задачи брокером (at-least-once)
+    # или ручном перезапуске: уже опубликованные посты пропускаем без обращения к Telegram.
     if post.status == PostStatus.PUBLISHED:
         logger.info("Пост id=%s уже опубликован, повторная отправка пропущена.", post.id)
         return post
@@ -46,6 +48,7 @@ async def publish_post_to_telegram(
         post.error_message = None
         logger.info("Пост id=%s успешно опубликован в канал %s.", post.id, channel)
     except (RPCError, OSError, ValueError) as exc:
+        # Переводим пост в статус FAILED и сохраняем причину для мониторинга в /api/posts/errors
         logger.error("Ошибка публикации поста id=%s в Telegram: %s", post.id, exc)
         post.status = PostStatus.FAILED
         post.error_message = f"Telegram publish error: {exc}"
@@ -53,6 +56,7 @@ async def publish_post_to_telegram(
         if owns_client and tg_client.is_connected():
             await tg_client.disconnect()
 
+    # Фиксируем итоговый статус (PUBLISHED или FAILED) в БД в любом исходе
     await db.commit()
     await db.refresh(post)
     return post

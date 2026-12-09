@@ -1,26 +1,47 @@
-"""Точка входа Celery Worker и конфигурация периодического расписания Celery Beat."""
+"""Конфигурация Celery: гибридный брокер (RabbitMQ + Redis) и маршрутизация очередей."""
 
+from celery import Celery
+from celery.schedules import crontab
 
-from  celery import Celery
 from app.config import settings
+from app.logging_config import setup_logging
+
+setup_logging(debug=settings.DEBUG)
 
 celery_app = Celery(
     "aibot",
-    broker_url=settings.REDIS_URL,
+    broker=settings.CELERY_BROKER_URL,
     backend=settings.REDIS_URL,
-    include=["app.tasks"]
+    include=["app.tasks"],
 )
 
 celery_app.conf.update(
     timezone="UTC",
     enable_utc=True,
+    # Безопасная сериализация: запрещаем pickle, работаем только через JSON.
     task_serializer="json",
-    accept_content=["json"],
     result_serializer="json",
+    accept_content=["json"],
+    # Надёжность доставки: RabbitMQ удалит задачу из очереди только после её завершения.
+    task_acks_late=True,
+    task_reject_on_worker_lost=True,
+    worker_prefetch_multiplier=1,
+    result_expires=3600,
+    # Очередь по умолчанию для всех задач (совпадает с -Q default в docker-compose.yml).
+    task_default_queue="default",
+    # Маршрутизация: изолируем задачи чтения Telegram в отдельную однопоточную очередь.
+    task_routes={
+        "app.tasks.collect_telegram_task": {"queue": "collect_telegram"},
+    },
+    # Расписание Celery Beat берёт интервал в минутах напрямую из .env.
     beat_schedule={
-        "colllect-news-every-30-minutes": {
-            "task": "app.tasks.collect_news_task",
-            "schedule": 30 * 60 # каждые 30 минут
+        "collect-sites-periodic": {
+            "task": "app.tasks.collect_sites_task",
+            "schedule": crontab(minute=f"*/{settings.COLLECT_INTERVAL_MINUTES}"),
+        },
+        "collect-telegram-periodic": {
+            "task": "app.tasks.collect_telegram_task",
+            "schedule": crontab(minute=f"*/{settings.COLLECT_INTERVAL_MINUTES}"),
         },
     },
 )

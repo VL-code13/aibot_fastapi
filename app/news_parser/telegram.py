@@ -6,10 +6,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon import TelegramClient
 
-from app.config import settings  # <-- ДОБАВЛЕНО
 from app.models import Keyword, NewsItem, Source, SourceType
+from app.news_parser.service import create_news_if_new
 from app.telegram.bot import create_telegram_client
-from app.utils import compute_content_hash, matches_keywords, matches_language  # <-- ИЗМЕНЕНО
 
 
 def _extract_title(text: str, max_len: int = 120) -> str:
@@ -60,40 +59,24 @@ async def parse_telegram_sources(
             async for message in tg_client.iter_messages(source.url, limit=messages_limit):
                 raw_text = (getattr(message, "message", None) or "").strip()
                 if not raw_text:
-                    continue  # Пропускаем пустые сообщения
-
-                # <-- ДОБАВЛЕНО: фильтрация по разрешённым языкам
-                if not matches_language(raw_text, settings.ALLOWED_LANGUAGES):
                     continue
-
-                if not matches_keywords(raw_text, keywords):
-                    continue  # Пропускаем сообщения, не содержащие ключевых слов
-
-                title = _extract_title(raw_text)
-                msg_url = _build_message_url(source.url, message.id)
-                content_hash = compute_content_hash(source=source.name, title=title, url=msg_url)
-
-                exists = await db.execute(
-                    select(NewsItem.id).where(NewsItem.content_hash == content_hash)
-                )
-                if exists.scalar_one_or_none() is not None:
-                    continue  # Пропускаем дубликаты
 
                 pub_date = message.date
                 if pub_date.tzinfo is None:
                     pub_date = pub_date.replace(tzinfo=UTC)
 
-                news_item = NewsItem(
-                    content_hash=content_hash,
-                    title=title,
-                    url=msg_url,
-                    summary=raw_text[:500],  # Ограничиваем длину summary до 500 символов
-                    source=source.name,
+                news_item = await create_news_if_new(
+                    db,
+                    source_name=source.name,
+                    title=_extract_title(raw_text),
+                    summary=raw_text[:500],
                     published_at=pub_date,
+                    url=_build_message_url(source.url, message.id),
                     raw_text=raw_text,
+                    keywords=keywords,
                 )
-                db.add(news_item)
-                saved_items.append(news_item)
+                if news_item is not None:
+                    saved_items.append(news_item)
     finally:
         if owns_client and tg_client.is_connected():
             await tg_client.disconnect()

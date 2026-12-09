@@ -1,11 +1,10 @@
-"""Маршруты REST API для управления источниками, ключевыми словами и мониторинга постов."""
+"""Слой REST API (FastAPI): маршрутизация, валидация контрактов и управление транзакциями."""
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.ai.generator import generate_post_for_news
+from app.ai.generator import generate_post_for_news, get_news_for_generation
 from app.ai.openai_client import OpenAIGeneratorClient
 from app.api.schemas import (
     GenerateRequest,
@@ -20,11 +19,12 @@ from app.api.schemas import (
 from app.database import get_db
 from app.models import Keyword, NewsItem, Post, PostStatus, Source
 
+# Единый роутер с префиксом /api группирует все маршруты в Swagger (/docs).
 router = APIRouter(prefix="/api")
 
 
 def get_ai_client() -> OpenAIGeneratorClient:
-    """Фабрика зависимости для внедрения клиента OpenAI в эндпоинты."""
+    """Фабрика зависимости (Dependency Injection) для подмены AI-клиента в тестах."""
     return OpenAIGeneratorClient()
 
 
@@ -49,18 +49,11 @@ async def list_sources(db: AsyncSession = Depends(get_db)) -> list[Source]:
     tags=["Sources"],
 )
 async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db)) -> Source:
-    """Создаёт новый источник (сайт или Telegram-канал) с проверкой уникальности URL."""
+    """Создаёт источник новостей с проверкой уникальности на уровне БД."""
     source = Source(**payload.model_dump())
     db.add(source)
-    try:
-        await db.commit()
-        await db.refresh(source)
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Источник с таким URL или username уже существует",
-        )
+    await db.commit()
+    await db.refresh(source)
     return source
 
 
@@ -75,23 +68,17 @@ async def update_source(
     payload: SourceUpdate,
     db: AsyncSession = Depends(get_db),
 ) -> Source:
-    """Частично обновляет имя, URL или статус активности источника по его ID."""
+    """Частичное обновление (PATCH) только явно переданных полей модели."""
     source = await db.get(Source, source_id)
     if not source:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Источник не найден")
 
+    # exclude_unset=True защищает непереданные поля от перезаписи значениями None.
     for field, value in payload.model_dump(exclude_unset=True).items():
         setattr(source, field, value)
 
-    try:
-        await db.commit()
-        await db.refresh(source)
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Источник с таким URL или username уже существует",
-        )
+    await db.commit()
+    await db.refresh(source)
     return source
 
 
@@ -102,7 +89,7 @@ async def update_source(
     tags=["Sources"],
 )
 async def delete_source(source_id: int, db: AsyncSession = Depends(get_db)) -> None:
-    """Удаляет источник новостей из базы данных по его ID."""
+    """Удаляет источник новостей по первичному ключу."""
     source = await db.get(Source, source_id)
     if not source:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Источник не найден")
@@ -119,7 +106,7 @@ async def delete_source(source_id: int, db: AsyncSession = Depends(get_db)) -> N
     tags=["Keywords"],
 )
 async def list_keywords(db: AsyncSession = Depends(get_db)) -> list[Keyword]:
-    """Возвращает все ключевые слова, используемые для фильтрации новостей."""
+    """Возвращает словарь ключевых слов для фильтрации новостей."""
     result = await db.execute(select(Keyword).order_by(Keyword.id))
     return list(result.scalars().all())
 
@@ -132,7 +119,7 @@ async def list_keywords(db: AsyncSession = Depends(get_db)) -> list[Keyword]:
     tags=["Keywords"],
 )
 async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_db)) -> Keyword:
-    """Нормализует ключевое слово в нижний регистр и сохраняет в базу данных."""
+    """Нормализует слово в нижний регистр (исключение дублей по регистру) и сохраняет в БД."""
     normalized_word = payload.word.strip().lower()
     if not normalized_word:
         raise HTTPException(
@@ -142,15 +129,8 @@ async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_
 
     kw = Keyword(word=normalized_word)
     db.add(kw)
-    try:
-        await db.commit()
-        await db.refresh(kw)
-    except IntegrityError:
-        await db.rollback()
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Такое ключевое слово уже добавлено",
-        )
+    await db.commit()
+    await db.refresh(kw)
     return kw
 
 
@@ -161,7 +141,7 @@ async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_
     tags=["Keywords"],
 )
 async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) -> None:
-    """Удаляет ключевое слово из фильтра по его ID."""
+    """Удаляет ключевое слово из фильтра по первичному ключу."""
     kw = await db.get(Keyword, keyword_id)
     if not kw:
         raise HTTPException(
@@ -183,7 +163,7 @@ async def list_news(
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
     db: AsyncSession = Depends(get_db),
 ) -> list[NewsItem]:
-    """Возвращает последние собранные новости, отсортированные по дате публикации."""
+    """Возвращает последние собранные новости с ограничением выборки (pagination limit)."""
     result = await db.execute(select(NewsItem).order_by(NewsItem.published_at.desc()).limit(limit))
     return list(result.scalars().all())
 
@@ -201,7 +181,7 @@ async def list_posts(
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
     db: AsyncSession = Depends(get_db),
 ) -> list[Post]:
-    """Возвращает историю сгенерированных постов с возможностью фильтрации по статусу."""
+    """Возвращает журнал постов с опциональной фильтрацией по статусу (State Machine)."""
     query = select(Post).order_by(Post.id.desc()).limit(limit)
     if status_filter is not None:
         query = query.where(Post.status == status_filter)
@@ -219,7 +199,7 @@ async def list_failed_posts(
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
     db: AsyncSession = Depends(get_db),
 ) -> list[Post]:
-    """Возвращает список постов со статусом FAILED и текстом возникших ошибок."""
+    """Выборка сбойных постов (status == FAILED) для мониторинга отказов AI и Telegram."""
     result = await db.execute(
         select(Post).where(Post.status == PostStatus.FAILED).order_by(Post.id.desc()).limit(limit)
     )
@@ -234,23 +214,13 @@ async def list_failed_posts(
     tags=["Generation"],
 )
 async def generate_post_manually(
+    # default_factory позволяет вызывать эндпоинт с пустым телом {} без ошибки 422.
     payload: GenerateRequest = Body(default_factory=GenerateRequest),
     db: AsyncSession = Depends(get_db),
     ai_client: OpenAIGeneratorClient = Depends(get_ai_client),
 ) -> Post:
-    """Генерирует Telegram-пост по указанному news_id или по последней свежей новости."""
-    if payload.news_id:
-        news = await db.get(NewsItem, payload.news_id)
-    else:
-        subquery = select(Post.news_id)
-        result = await db.execute(
-            select(NewsItem)
-            .where(NewsItem.id.not_in(subquery))
-            .order_by(NewsItem.published_at.desc())
-            .limit(1)
-        )
-        news = result.scalar_one_or_none()
-
+    """Синхронный запуск сервисного слоя генерации по news_id или для последней необработанной."""
+    news = await get_news_for_generation(db=db, news_id=payload.news_id)
     if not news:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -258,6 +228,7 @@ async def generate_post_manually(
         )
 
     post = await generate_post_for_news(db=db, news=news, ai_client=ai_client)
+    # Запись со статусом FAILED уже зафиксирована в БД, клиенту транслируем 502 Bad Gateway.
     if post.status == PostStatus.FAILED:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,

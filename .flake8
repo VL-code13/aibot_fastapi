@@ -1,21 +1,14 @@
 [flake8]
-# Максимальная длина строки (современный стандарт для FastAPI/Pydantic вместо устаревших 79)
 max-line-length = 100
 
-# Игнорируем служебные директории
 exclude =
     .git,
     .venv,
     __pycache__,
     .pytest_cache,
     build,
-    dist
+    dist,
+    alembic
 
-# Игнорируемые правила:
-# D100 / D104 — не требовать docstring в пустых __init__.py
-# D105 / D107 — не требовать docstring в магических методах (__init__ и т.д.)
-# W503 — перенос строки перед бинарным оператором (устаревшее правило PEP 8)
 extend-ignore = D104, D105, D107, W503
-
-# Включаем проверку docstrings по стилю Google/PEP 257
 docstring-convention = pep257
