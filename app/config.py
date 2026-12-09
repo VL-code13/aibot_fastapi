@@ -1,5 +1,7 @@
 """Слой конфигурации (pydantic-settings): сборка адресов подключения и валидация при старте."""
 
+import json
+
 from pydantic import Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -13,7 +15,6 @@ class Settings(BaseSettings):
     POSTGRES_DB: str = "aibot"
     POSTGRES_HOST: str = "localhost"
     POSTGRES_PORT: int = 5432
-    # Позволяет подменить строку подключения целиком (используется в автотестах для SQLite).
     CUSTOM_DATABASE_URL: str | None = None
 
     # --- 2. Параметры RabbitMQ (Broker) ---
@@ -69,13 +70,15 @@ class Settings(BaseSettings):
     @field_validator("ALLOWED_LANGUAGES", mode="before")
     @classmethod
     def parse_allowed_languages(cls, v: str | list[str]) -> list[str]:
-        """Позволяет задавать языки в .env и как JSON-список, и через запятую (ru,en)."""
+        """Поддерживает форматы ALLOWED_LANGUAGES=ru,en и ALLOWED_LANGUAGES=["ru","en"]."""
         if isinstance(v, str):
-            v = v.strip()
-            if not v:
+            raw = v.strip()
+            if not raw:
                 return []
-            if not v.startswith("["):
-                return [lang.strip().lower() for lang in v.split(",") if lang.strip()]
+            if raw.startswith("["):
+                parsed = json.loads(raw)
+                return [str(lang).strip().lower() for lang in parsed if str(lang).strip()]
+            return [lang.strip().lower() for lang in raw.split(",") if lang.strip()]
         return v
 
     @property
@@ -114,6 +117,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         env_ignore_empty=True,
+        enable_decoding=False,
     )
 
 

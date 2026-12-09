@@ -7,21 +7,20 @@ from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 
-from app import models  # noqa: F401 — гарантируем регистрацию всех моделей в Base.metadata
 from app.api.endpoints import router as api_router
 from app.config import settings
-from app.database import Base, engine
+from app.database import engine
 from app.logging_config import setup_logging
 
-# Инициализируем логирование до создания приложения
+# Инициализируем единый формат логирования до создания экземпляра FastAPI
 setup_logging(debug=settings.DEBUG)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    """Управляет жизненным циклом приложения: создаёт таблицы БД при старте."""
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+    """Управляет жизненным циклом приложения: освобождает пул соединений при остановке."""
+    # Схема БД в PostgreSQL управляется исключительно миграциями Alembic (`alembic upgrade head`),
+    # поэтому вызов Base.metadata.create_all здесь намеренно убран.
     yield
     await engine.dispose()
 
@@ -36,7 +35,7 @@ app = FastAPI(
 
 @app.exception_handler(IntegrityError)
 async def integrity_error_handler(_request: Request, _exc: IntegrityError) -> JSONResponse:
-    """Преобразует ошибки уникальности БД в безопасный ответ HTTP 400."""
+    """Преобразует ошибки нарушения уникальности БД в безопасный ответ HTTP 400."""
     return JSONResponse(
         status_code=status.HTTP_400_BAD_REQUEST,
         content={"detail": "Запись с такими уникальными параметрами уже существует"},
