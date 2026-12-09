@@ -47,6 +47,8 @@ click-repl==0.4.1
     # via celery
 colorama==0.4.6 ; sys_platform == 'win32'
     # via pytest
+coverage==7.18.0
+    # via pytest-cov
 fastapi==0.165.2
     # via aibot-fastapi
 feedparser==6.0.14
@@ -103,7 +105,9 @@ packaging==26.3
     #   kombu
     #   pytest
 pluggy==1.7.0
-    # via pytest
+    # via
+    #   pytest
+    #   pytest-cov
 prompt-toolkit==3.0.53
     # via click-repl
 psycopg2-binary==2.9.13
@@ -130,8 +134,11 @@ pyflakes==4.1.0
 pygments==2.21.0
     # via pytest
 pytest==9.2.0
-    # via pytest-asyncio
+    # via
+    #   pytest-asyncio
+    #   pytest-cov
 pytest-asyncio==1.5.0
+pytest-cov==7.1.0
 python-dateutil==2.9.0.post0
     # via celery
 python-dotenv==1.2.4

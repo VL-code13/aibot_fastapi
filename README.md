@@ -41,6 +41,7 @@
   * На уровне парсинга повторные новости отсекаются по уникальному индексу `NewsItem.content_hash` (SHA-256 от канонического URL или связки «источник + заголовок»).
   * На уровне публикации повторная отправка блокируется проверкой статуса `PostStatus.PUBLISHED`.
 * **Конечный автомат статусов (State Machine):** каждый пост проходит жизненный цикл `new` → `generated` → `published` (либо `failed` с сохранением текста ошибки в `error_message`).
+* **Управление схемой БД через Alembic:** асинхронные миграции отслеживают изменения таблиц PostgreSQL без потери данных, а в автотестах используется изолированная SQLite in-memory база.
 * **Изоляция циклов событий (`asyncio.run`):** фоновые задачи Celery создают собственный пул подключений `AsyncEngine` на время выполнения корутины и корректно закрывают его в блоке `finally`.
 
 ---
@@ -49,10 +50,12 @@
 
 ```text
 aibot_fastapi/
+├── alembic/                     # Асинхронные миграции базы данных (env.py, versions/)
 ├── app/
-│   ├── main.py                  # Точка входа FastAPI, lifespan и настройка логирования
+│   ├── main.py                  # Точка входа FastAPI, lifespan и глобальный обработчик ошибок
 │   ├── config.py                # Конфигурация (pydantic-settings) с вычисляемыми DSN
 │   ├── database.py              # Асинхронный движок SQLAlchemy 2.0 и фабрика сессий
+│   ├── logging_config.py        # Единая конфигурация структурированного логирования
 │   ├── models.py                # ORM-модели: Source, Keyword, NewsItem, Post
 │   ├── utils.py                 # Очистка HTML, SHA-256 хеширование, языковой и kw-фильтры
 │   ├── tasks.py                 # Фоновые задачи Celery и пайплайн chain(generate -> publish)
@@ -60,6 +63,7 @@ aibot_fastapi/
 │   │   ├── endpoints.py         # REST API эндпоинты управления и мониторинга
 │   │   └── schemas.py           # Pydantic-схемы валидации запросов и ответов
 │   ├── news_parser/
+│   │   ├── service.py           # Общий сервис фильтрации, дедупликации и сохранения новостей
 │   │   ├── sites.py             # Асинхронный RSS/Atom парсер
 │   │   └── telegram.py          # Парсер публичных Telegram-каналов через Telethon
 │   ├── ai/
@@ -68,9 +72,12 @@ aibot_fastapi/
 │   └── telegram/
 │       ├── bot.py               # Фабрика клиента Telethon
 │       └── publisher.py         # Идемпотентная отправка постов в целевой канал
-├── tests/                       # Автотесты (pytest + pytest-asyncio)
+├── .github/workflows/ci.yml     # CI-пайплайн GitHub Actions (ruff, flake8, pytest)
+├── tests/                       # Автотесты (pytest + pytest-asyncio + pytest-cov)
+├── alembic.ini                  # Конфигурация Alembic и пост-обработка миграций через ruff
 ├── celery_worker.py             # Конфигурация Celery, маршрутизация очередей и расписание Beat
 ├── docker-compose.yml           # Оркестрация 7 сервисов (API, 2 воркера, Beat, PG, RabbitMQ, Redis)
+├── Dockerfile                   # Образ приложения на Python 3.12 + uv
 ├── Makefile                     # Команды для линтинга, тестов и экспорта зависимостей
 ├── pyproject.toml               # Конфигурация проекта, зависимостей и линтеров (ruff, flake8)
 ├── requirements.txt             # Экспортированные зависимости для совместимости с pip
@@ -95,10 +102,22 @@ cp .env.example .env
 uv sync
 ```
 
-*(Опционально для работы с Telegram)* Создайте файл авторизации `aibot_session.session` перед первым запуском (потребуется один раз ввести номер телефона и код из Telegram):
+*(Для работы с Telegram-источниками и публикацией постов)* Создайте файл авторизации `aibot_session.session` перед запуском воркеров (потребуется один раз ввести номер телефона и код подтверждения из Telegram):
 
 ```bash
-uv run python -c "import asyncio; from app.telegram.bot import create_telegram_client; asyncio.run(create_telegram_client().start())"
+uv run python -c "
+import asyncio
+from app.telegram.bot import get_telegram_client
+
+async def auth():
+    client = get_telegram_client()
+    await client.start()
+    me = await client.get_me()
+    print(f'Авторизован как: {me.first_name} (@{me.username})')
+    await client.disconnect()
+
+asyncio.run(auth())
+"
 ```
 
 ---
@@ -108,12 +127,13 @@ uv run python -c "import asyncio; from app.telegram.bot import create_telegram_c
 Поднимает полный стек: PostgreSQL, RabbitMQ (с веб-интерфейсом на порту `15672`), Redis, FastAPI, два воркера Celery и планировщик Beat:
 
 ```bash
+# Сборка и фоновый запуск всех сервисов
 docker compose up -d --build
-```
 
-Проверка состояния контейнеров:
+# Применение миграций базы данных
+docker compose exec api alembic upgrade head
 
-```bash
+# Проверка состояния контейнеров
 docker compose ps
 ```
 
@@ -124,9 +144,10 @@ docker compose ps
 
 ### 3. Локальный запуск для разработки (через `uv`)
 
-1. Поднимите инфраструктуру в Docker:
+1. Поднимите инфраструктуру в Docker и примените миграции:
    ```bash
    docker compose up -d postgres rabbitmq redis
+   uv run alembic upgrade head
    ```
 2. В отдельных терминалах запустите API, воркеры и планировщик:
    ```bash
@@ -156,12 +177,12 @@ curl -X POST "http://localhost:8000/api/sources/" \
   -d '{
     "type": "site",
     "name": "Habr Python",
-    "url": "[https://habr.com/ru/rss/hubs/python/articles/](https://habr.com/ru/rss/hubs/python/articles/)",
+    "url": "https://habr.com/ru/rss/hubs/python/articles/",
     "enabled": true
   }'
 ```
 
-Добавить публичный Telegram-канал:
+Добавить публичный Telegram-канал *(требуется авторизованный файл `aibot_session.session`)*:
 ```bash
 curl -X POST "http://localhost:8000/api/sources/" \
   -H "Content-Type: application/json" \
@@ -232,9 +253,12 @@ curl -X GET "http://localhost:8000/api/posts/errors"
 
 ## Тестирование и контроль качества
 
-В проекте настроены автотесты (`pytest`) и статический анализ кода (`ruff`, `flake8`):
+В проекте настроены автотесты (`pytest`, покрытие кода ~81%) и статический анализ кода (`ruff`, `flake8`), которые также автоматически запускаются в **GitHub Actions** при каждом Pull Request и пуше в `main`:
 
 ```bash
 # Запуск всех линтеров, форматтера и тестов одной командой
 make check
+
+# Запуск тестов с отчётом о покрытии кода
+uv run pytest --cov=app --cov-report=term-missing
 ```
