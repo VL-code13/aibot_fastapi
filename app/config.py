@@ -1,5 +1,6 @@
 """Конфигурация приложения на базе pydantic-settings с вычисляемыми DSN."""
 
+import json
 import sys
 from typing import Annotated
 from urllib.parse import quote
@@ -65,13 +66,15 @@ class Settings(BaseSettings):
     @field_validator("ALLOWED_LANGUAGES", mode="before")
     @classmethod
     def parse_allowed_languages(cls, v: str | list[str]) -> list[str]:
-        """Позволяет задавать языки в .env и как JSON-список, и через запятую (ru,en)."""
+        """Поддерживает и CSV-строку (ru,en), и JSON-массив (["ru","en"])."""
         if isinstance(v, str):
             v = v.strip()
             if not v:
                 return []
-            if not v.startswith("["):
-                return [lang.strip().lower() for lang in v.split(",") if lang.strip()]
+            if v.startswith("["):
+                parsed = json.loads(v)
+                return [str(lang).strip().lower() for lang in parsed if str(lang).strip()]
+            return [lang.strip().lower() for lang in v.split(",") if lang.strip()]
         return v
 
     @computed_field  # type: ignore[prop-decorator]

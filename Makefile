@@ -26,7 +26,7 @@ build:
 
 # Экспорт зависимостей в requirements.txt
 requirements:
-	uv export --no-hashes -o requirements.txt
+	uv export --no-dev --no-hashes -o requirements.txt
 
 # Автоисправление форматирования, импортов и пустых строк через ruff
 format:
