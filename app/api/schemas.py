@@ -1,6 +1,7 @@
 """Pydantic-схемы для валидации запросов и сериализации ответов REST API."""
 
 from datetime import datetime
+from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -89,4 +90,34 @@ class GenerateRequest(BaseModel):
     news_id: str | None = Field(
         default=None,
         description="ID новости из БД (если не указан — берётся последняя необработанная новость)",
+    )
+
+
+class CollectTarget(StrEnum):
+    """Варианты выбора источников при ручном запуске сбора новостей."""
+
+    ALL = "all"
+    SITE = "site"
+    TG = "tg"
+
+
+class CollectRequest(BaseModel):
+    """Схема запроса для ручного запуска фонового сбора новостей."""
+
+    # По умолчанию собираем только RSS-сайты, если явно не передано иное,
+    #  либо можно указать "all" для запуска обеих очередей одновременно.
+    target: CollectTarget = Field(
+        default=CollectTarget.SITE,
+        description="Тип источников для сбора: site (RSS/сайты), tg (Telegram) или all (все)",
+    )
+
+
+class CollectResponse(BaseModel):
+    """Схема ответа с идентификаторами поставленных в очередь задач Celery."""
+
+    status: str = Field(default="queued", description="Статус постановки задач в брокер")
+    target: CollectTarget = Field(..., description="Запрошенный режим сбора")
+    task_ids: dict[str, str] = Field(
+        ...,
+        description="Словарь {имя_очереди: celery_task_id} для отслеживания выполнения",
     )

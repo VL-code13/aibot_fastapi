@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -130,3 +131,45 @@ async def test_news_posts_and_error_logs(client: AsyncClient, db_session: AsyncS
     assert len(errors_data) == 1
     assert errors_data[0]["status"] == "failed"
     assert "429 Too Many Requests" in errors_data[0]["error_message"]
+
+
+async def test_trigger_news_collection(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Проверяет постановку фоновых задач сбора новостей в очереди Celery по HTTP 202."""
+    from types import SimpleNamespace
+
+    from app.tasks import collect_sites_task, collect_telegram_task
+
+    # Изоляция от брокера RabbitMQ: подменяем .delay() на возврат фиктивного AsyncResult с id.
+    monkeypatch.setattr(
+        collect_sites_task,
+        "delay",
+        lambda: SimpleNamespace(id="site-task-uuid-1"),
+    )
+    monkeypatch.setattr(
+        collect_telegram_task,
+        "delay",
+        lambda: SimpleNamespace(id="tg-task-uuid-2"),
+    )
+
+    # 1. Вызов с пустым телом {} — по умолчанию запускается только сбор сайтов (target="site").
+    resp_default = await client.post("/api/collect/", json={})
+    assert resp_default.status_code == 202
+    assert resp_default.json() == {
+        "status": "queued",
+        "target": "site",
+        "task_ids": {"default": "site-task-uuid-1"},
+    }
+
+    # 2. Вызов с target="all" — запускаются обе очереди (default и collect_telegram).
+    resp_all = await client.post("/api/collect/", json={"target": "all"})
+    assert resp_all.status_code == 202
+    assert resp_all.json() == {
+        "status": "queued",
+        "target": "all",
+        "task_ids": {
+            "default": "site-task-uuid-1",
+            "collect_telegram": "tg-task-uuid-2",
+        },
+    }

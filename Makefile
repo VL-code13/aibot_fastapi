@@ -43,3 +43,7 @@ test:
 
 # Полная проверка перед коммитом: форматирование + линтер + тесты
 check: format lint test
+
+# Замер покрытия кода тестами с выводом непокрытых строк
+cov:
+	uv run pytest --cov=app --cov-report=term-missing --cov-report=html

@@ -1,5 +1,7 @@
 """Слой REST API (FastAPI): маршрутизация, валидация контрактов и управление транзакциями."""
 
+import asyncio
+
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,6 +9,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.ai.generator import generate_post_for_news, get_news_for_generation
 from app.ai.openai_client import OpenAIGeneratorClient
 from app.api.schemas import (
+    CollectRequest,
+    CollectResponse,
+    CollectTarget,
     GenerateRequest,
     KeywordCreate,
     KeywordOut,
@@ -18,6 +23,7 @@ from app.api.schemas import (
 )
 from app.database import get_db
 from app.models import Keyword, NewsItem, Post, PostStatus, Source
+from app.tasks import collect_sites_task, collect_telegram_task
 
 # Единый роутер с префиксом /api группирует все маршруты в Swagger (/docs).
 router = APIRouter(prefix="/api")
@@ -49,7 +55,7 @@ async def list_sources(db: AsyncSession = Depends(get_db)) -> list[Source]:
     tags=["Sources"],
 )
 async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db)) -> Source:
-    """Создаёт источник новостей с проверкой уникальности на уровне БД."""
+    """Создаёт источник новостей; дубликаты URL перехватываются глобальным handler в main.py."""
     source = Source(**payload.model_dump())
     db.add(source)
     await db.commit()
@@ -152,7 +158,7 @@ async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) ->
     await db.commit()
 
 
-# --- Просмотр новостей, истории постов и ручная генерация ---
+# --- Просмотр новостей, истории постов и ручное управление конвейером ---
 @router.get(
     "/news/",
     response_model=list[NewsItemOut],
@@ -204,6 +210,37 @@ async def list_failed_posts(
         select(Post).where(Post.status == PostStatus.FAILED).order_by(Post.id.desc()).limit(limit)
     )
     return list(result.scalars().all())
+
+
+@router.post(
+    "/collect/",
+    response_model=CollectResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Запустить фоновый сбор новостей вручную",
+    tags=["Collection"],
+)
+async def trigger_news_collection(
+    # default_factory позволяет отправлять пустое тело {} (запустит сбор сайтов по умолчанию).
+    payload: CollectRequest = Body(default_factory=CollectRequest),
+) -> CollectResponse:
+    """Ставит задачи парсинга в очереди RabbitMQ без блокировки HTTP-запроса (HTTP 202)."""
+    task_ids: dict[str, str] = {}
+
+    # Вызов .delay() выполняет синхронную публикацию сообщения в сокет RabbitMQ,
+    # поэтому выносим его в поток через asyncio.to_thread, чтобы не блокировать event loop.
+    if payload.target in (CollectTarget.SITE, CollectTarget.ALL):
+        site_task = await asyncio.to_thread(collect_sites_task.delay)
+        task_ids["default"] = str(site_task.id)
+
+    if payload.target in (CollectTarget.TG, CollectTarget.ALL):
+        tg_task = await asyncio.to_thread(collect_telegram_task.delay)
+        task_ids["collect_telegram"] = str(tg_task.id)
+
+    return CollectResponse(
+        status="queued",
+        target=payload.target,
+        task_ids=task_ids,
+    )
 
 
 @router.post(
