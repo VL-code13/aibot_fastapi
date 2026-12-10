@@ -1,6 +1,6 @@
 """Общая логика фильтрации, дедупликации и подготовки новостей к сохранению."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -22,7 +22,16 @@ async def create_news_if_new(
     keywords: list[str],
     hint_lang: str | None = None,
 ) -> NewsItem | None:
-    """Проверяет фильтры, уникальность и добавляет новость в сессию БД (без commit)."""
+    """Проверяет свежесть, фильтры, уникальность и добавляет новость в сессию БД (без commit)."""
+    # Защита от повторного сбора после очистки БД по TTL:
+    # если новость старше окна хранения (DEDUP_TTL_DAYS), пропускаем её.
+    cutoff = datetime.now(UTC) - timedelta(days=settings.DEDUP_TTL_DAYS)
+    normalized_pub = (
+        published_at.replace(tzinfo=UTC) if published_at.tzinfo is None else published_at
+    )
+    if normalized_pub < cutoff:
+        return None
+
     text_to_check = raw_text or f"{title} {summary}"
 
     if not matches_language(text_to_check, settings.ALLOWED_LANGUAGES, hint_lang=hint_lang):
@@ -42,7 +51,7 @@ async def create_news_if_new(
         url=url,
         summary=summary,
         source=source_name,
-        published_at=published_at,
+        published_at=normalized_pub,
         raw_text=raw_text,
     )
     db.add(news_item)

@@ -19,13 +19,11 @@ SAMPLE_RSS = """<?xml version="1.0" encoding="UTF-8" ?>
         <description>
             &lt;p&gt;Обзор &lt;b&gt;асинхронных&lt;/b&gt; возможностей фреймворка.&lt;/p&gt;
         </description>
-        <pubDate>Mon, 01 Dec 2026 12:00:00 GMT</pubDate>
     </item>
     <item>
         <title>Рецепт домашнего борща</title>
         <link>https://habr.com/ru/articles/1002/</link>
         <description>Пошаговое руководство по кулинарии.</description>
-        <pubDate>Mon, 01 Dec 2026 11:00:00 GMT</pubDate>
     </item>
 </channel>
 </rss>

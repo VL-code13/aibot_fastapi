@@ -1,12 +1,18 @@
-"""Тесты модуля публикации в Telegram и цепочки фоновых задач Celery."""
+"""Тесты модуля публикации в Telegram, цепочки фоновых задач Celery и очистки БД по TTL."""
 
-from datetime import UTC, datetime
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon.errors import RPCError
 
+from app.config import settings
 from app.models import NewsItem, Post, PostStatus
+from app.news_parser.service import create_news_if_new
 from app.tasks import (
+    _run_cleanup_old_records,
     collect_sites_task,
     collect_telegram_task,
     generate_post_task,
@@ -50,7 +56,7 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession) 
     db_session.add(post)
     await db_session.commit()
 
-    # 1. Успешная публикация: статус переходит в PUBLISHED, фиксируется время.
+    # 1. Успешная публикация: статус переходит в PUBLISHED, фиксируется время отправки.
     tg_client = FakePublisherClient()
     published = await publish_post_to_telegram(
         db=db_session,
@@ -62,7 +68,7 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession) 
     assert published.published_at is not None
     assert tg_client.sent_messages == [("@test_channel", post.generated_text)]
 
-    # 2. Повторный вызов (имитация ретрая при task_acks_late=True) не отправляет дубль.
+    # 2. Повторный вызов (имитация ретрая Celery при task_acks_late=True) не отправляет дубль.
     await publish_post_to_telegram(
         db=db_session,
         post=published,
@@ -71,7 +77,7 @@ async def test_publish_post_lifecycle_and_idempotency(db_session: AsyncSession) 
     )
     assert len(tg_client.sent_messages) == 1
 
-    # 3. Ошибка Telegram API -> статус FAILED и сохранение причины в error_message.
+    # 3. Ошибка Telegram API -> статус FAILED и сохранение причины в error_message для аудита.
     broken_post = Post(
         news_id=news.id,
         generated_text="Пост для проверки ошибки",
@@ -103,6 +109,7 @@ def test_celery_tasks_pipeline_chaining(monkeypatch) -> None:
             self.tasks = tasks
 
         def apply_async(self) -> None:
+            """Имитирует отправку цепочки задач в брокер RabbitMQ."""
             scheduled_pipelines.append((self.tasks, True))
 
     async def _fake_collect_sites() -> list[str]:
@@ -126,7 +133,7 @@ def test_celery_tasks_pipeline_chaining(monkeypatch) -> None:
     monkeypatch.setattr("app.tasks._run_publish_post", _fake_publish)
     monkeypatch.setattr("app.tasks.chain", FakeChain)
 
-    # 1. Сбор сайтов (очередь default) ставит 2 цепочки в брокер.
+    # 1. Сбор сайтов (очередь default) ставит 2 независимые цепочки в брокер.
     sites_res = collect_sites_task()
     assert sites_res == ["site-uuid-1", "site-uuid-2"]
     assert len(scheduled_pipelines) == 2
@@ -148,3 +155,68 @@ def test_celery_tasks_pipeline_chaining(monkeypatch) -> None:
     assert generate_post_task("site-uuid-2") is None
     assert publish_post_task(101) == {"post_id": 101, "status": "published"}
     assert publish_post_task(None) == {"post_id": None, "status": "skipped"}
+
+
+async def test_cleanup_old_records_and_ttl_freshness_filter(
+    db_session: AsyncSession,
+    monkeypatch,
+) -> None:
+    """Проверяет удаление записей старше DEDUP_TTL_DAYS и фильтр свежести при парсинге."""
+    # Устанавливаем время жизни записей в 1 сутки для проверки политики ретеншна.
+    monkeypatch.setattr(settings, "DEDUP_TTL_DAYS", 1)
+    now = datetime.now(UTC)
+
+    # 1. Устаревшая новость (создана 2 дня назад) — должна быть удалена вместе со своим постом.
+    old_news = NewsItem(
+        content_hash="1" * 64,
+        title="Старая новость",
+        summary="Описание старой новости",
+        source="Habr",
+        published_at=now - timedelta(days=2),
+        created_at=now - timedelta(days=2),
+    )
+    # 2. Свежая новость (создана 2 часа назад) — должна остаться в базе.
+    fresh_news = NewsItem(
+        content_hash="2" * 64,
+        title="Свежая новость",
+        summary="Описание свежей новости",
+        source="Habr",
+        published_at=now - timedelta(hours=2),
+        created_at=now - timedelta(hours=2),
+    )
+    db_session.add_all([old_news, fresh_news])
+    await db_session.commit()
+
+    old_post = Post(news_id=old_news.id, generated_text="Старый пост", status=PostStatus.PUBLISHED)
+    fresh_post = Post(
+        news_id=fresh_news.id, generated_text="Свежий пост", status=PostStatus.GENERATED
+    )
+    db_session.add_all([old_post, fresh_post])
+    await db_session.commit()
+
+    # Подменяем _task_db_session, чтобы фоновая задача работала поверх тестовой БД в памяти.
+    @asynccontextmanager
+    async def _fake_task_session() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    monkeypatch.setattr("app.tasks._task_db_session", _fake_task_session)
+
+    stats = await _run_cleanup_old_records()
+    assert stats == {"deleted_posts": 1, "deleted_news": 1}
+
+    # Убеждаемся, что в обеих таблицах остались только свежие записи.
+    remaining_news = (await db_session.execute(select(NewsItem))).scalars().all()
+    remaining_posts = (await db_session.execute(select(Post))).scalars().all()
+    assert [n.id for n in remaining_news] == [fresh_news.id]
+    assert [p.id for p in remaining_posts] == [fresh_post.id]
+
+    # 3. Защита от повторного сбора после очистки: статья старше 24 часов отбрасывается парсером.
+    stale_item = await create_news_if_new(
+        db_session,
+        source_name="Habr",
+        title="Повторно пришедшая старая статья",
+        summary="Текст",
+        published_at=now - timedelta(hours=25),
+        keywords=[],
+    )
+    assert stale_item is None

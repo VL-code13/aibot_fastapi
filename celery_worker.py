@@ -33,7 +33,7 @@ celery_app.conf.update(
     task_routes={
         "app.tasks.collect_telegram_task": {"queue": "collect_telegram"},
     },
-    # Расписание Celery Beat берёт интервал в минутах напрямую из .env.
+    # Расписание Celery Beat: периодический сбор новостей и ежедневная очистка старых записей.
     beat_schedule={
         "collect-sites-periodic": {
             "task": "app.tasks.collect_sites_task",
@@ -42,6 +42,11 @@ celery_app.conf.update(
         "collect-telegram-periodic": {
             "task": "app.tasks.collect_telegram_task",
             "schedule": crontab(minute=f"*/{settings.COLLECT_INTERVAL_MINUTES}"),
+        },
+        # Запускаем очистку устаревших новостей и постов раз в сутки в 03:00 UTC.
+        "cleanup-old-records-daily": {
+            "task": "app.tasks.cleanup_old_records_task",
+            "schedule": crontab(hour=3, minute=0),
         },
     },
 )

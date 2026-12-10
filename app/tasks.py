@@ -1,12 +1,13 @@
-"""Фоновые задачи Celery: раздельный сбор новостей, AI-генерация и публикация в Telegram."""
+"""Фоновые задачи Celery: раздельный сбор новостей, AI-генерация, публикация и очистка БД."""
 
 import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 
 from celery import chain
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.ai.generator import generate_post_for_news
@@ -95,6 +96,31 @@ async def _run_publish_post(post_id: int | None) -> dict[str, int | str | None]:
         return {"post_id": post_id, "status": updated.status.value}
 
 
+async def _run_cleanup_old_records() -> dict[str, int]:
+    """Удаляет посты и новости старше settings.DEDUP_TTL_DAYS дней."""
+    cutoff = datetime.now(UTC) - timedelta(days=settings.DEDUP_TTL_DAYS)
+    async with _task_db_session() as db:
+        # Находим ID устаревших новостей, чтобы сначала удалить зависимые записи из posts
+        # и не нарушить ограничение внешнего ключа (ForeignKey posts.news_id -> news_items.id).
+        old_news_subquery = select(NewsItem.id).where(NewsItem.created_at < cutoff)
+
+        deleted_posts_res = await db.execute(
+            delete(Post).where(Post.news_id.in_(old_news_subquery))
+        )
+        deleted_news_res = await db.execute(delete(NewsItem).where(NewsItem.created_at < cutoff))
+        await db.commit()
+
+        deleted_posts = deleted_posts_res.rowcount or 0
+        deleted_news = deleted_news_res.rowcount or 0
+        logger.info(
+            "Очистка БД (TTL=%d дн.): удалено постов=%d, новостей=%d",
+            settings.DEDUP_TTL_DAYS,
+            deleted_posts,
+            deleted_news,
+        )
+        return {"deleted_posts": deleted_posts, "deleted_news": deleted_news}
+
+
 # --- Публичные задачи Celery (точки входа для Beat и очередей RabbitMQ) ---
 
 
@@ -128,3 +154,9 @@ def generate_post_task(news_id: str) -> int | None:
 def publish_post_task(post_id: int | None) -> dict[str, int | str | None]:
     """Этап 3 цепочки: отправка поста в Telegram-канал по полученному post_id."""
     return asyncio.run(_run_publish_post(post_id))
+
+
+@celery_app.task(name="app.tasks.cleanup_old_records_task")
+def cleanup_old_records_task() -> dict[str, int]:
+    """Периодическая задача очистки БД от устаревших новостей и постов по DEDUP_TTL_DAYS."""
+    return asyncio.run(_run_cleanup_old_records())
