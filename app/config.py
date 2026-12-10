@@ -1,10 +1,11 @@
 """Конфигурация приложения на базе pydantic-settings с вычисляемыми DSN."""
 
 import sys
+from typing import Annotated
 from urllib.parse import quote
 
 from pydantic import Field, computed_field, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -55,7 +56,7 @@ class Settings(BaseSettings):
     PARSE_SINCE_HOURS: int = Field(default=24, ge=1, le=168)
     HTTP_TIMEOUT: float = Field(default=15.0, ge=1.0, le=120.0)
     DEDUP_TTL_DAYS: int = Field(default=7, ge=1, le=365)
-    ALLOWED_LANGUAGES: list[str] = ["ru", "en"]
+    ALLOWED_LANGUAGES: Annotated[list[str], NoDecode] = ["ru", "en"]
     COLLECT_INTERVAL_MINUTES: int = Field(default=30, ge=1, le=1440)
     # Секретный ключ для защиты модифицирующих эндпоинтов (POST / PATCH / DELETE).
     # Если оставить пустым (""), проверка ключа отключается для удобства локальной разработки.
