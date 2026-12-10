@@ -1,6 +1,7 @@
 """Асинхронный парсер новостей с веб-сайтов (RSS/Atom ленты)."""
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from time import struct_time
 
@@ -13,30 +14,74 @@ from app.models import Keyword, NewsItem, Source, SourceType
 from app.news_parser.service import create_news_if_new
 from app.utils import clean_html
 
+logger = logging.getLogger(__name__)
+
+# Временные HTTP-ошибки сервера или лимиты запросов, при которых имеет смысл повторить запрос.
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+
 
 def _parse_published_date(entry: dict) -> datetime:
-    """Преобразует дату публикации записи RSS в объект datetime (UTC)."""
+    """Преобразует кортеж времени из записи RSS в timezone-aware datetime (UTC)."""
     parsed: struct_time | None = entry.get("published_parsed") or entry.get("updated_parsed")
     if parsed:
         return datetime(*parsed[:6], tzinfo=UTC)
     return datetime.now(UTC)
 
 
-async def fetch_rss_feed(url: str, timeout: float = 15.0) -> feedparser.FeedParserDict:
-    """Скачивает XML-код RSS-ленты по сети и разбирает его на список новостей."""
+async def fetch_rss_feed(
+    url: str,
+    timeout: float = 15.0,
+    max_retries: int = 3,
+    backoff_base: float = 1.0,
+) -> feedparser.FeedParserDict:
+    """Скачивает RSS/Atom ленту с экспоненциальной задержкой при временных сбоях сети."""
+    last_exc: Exception | None = None
+
+    # Переиспользуем один AsyncClient на все попытки, чтобы не открывать лишние TCP/TLS-сессии.
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-        response = await client.get(
-            url,
-            headers={
-                "User-Agent": "AIBotNewsParser/0.1 (+https://github.com/VL-code13/aibot_fastapi)"
-            },
-        )
-        response.raise_for_status()
-        return await asyncio.to_thread(feedparser.parse, response.text)
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = await client.get(
+                    url,
+                    headers={
+                        "User-Agent": (
+                            "AIBotNewsParser/0.1 (+https://github.com/VL-code13/aibot_fastapi)"
+                        )
+                    },
+                )
+                response.raise_for_status()
+                # feedparser — синхронный CPU-bound парсер XML; выносим его в пул потоков,
+                # чтобы не блокировать асинхронный event loop на крупных лентах.
+                return await asyncio.to_thread(feedparser.parse, response.text)
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                # Клиентские ошибки (403 Forbidden, 404 Not Found) не исправятся при повторе.
+                if exc.response.status_code not in _RETRYABLE_STATUS_CODES:
+                    raise
+            except httpx.RequestError as exc:
+                # Сетевые сбои (таймаут, обрыв соединения, DNS) считаем временными и повторяем.
+                last_exc = exc
+
+            if attempt < max_retries:
+                # Экспоненциальный backoff (1s -> 2s -> 4s) снижает нагрузку на удалённый сервер.
+                delay = backoff_base * (2 ** (attempt - 1))
+                logger.warning(
+                    "Попытка %d/%d загрузки %s не удалась (%s). Повтор через %.1f с...",
+                    attempt,
+                    max_retries,
+                    url,
+                    last_exc,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
     """Собирает, фильтрует и сохраняет новые статьи со всех активных RSS-источников."""
+    # Загружаем только активные сайты и справочник ключевых слов одним запросом каждый.
     sources_res = await db.execute(
         select(Source).where(Source.type == SourceType.SITE, Source.enabled.is_(True))
     )
@@ -50,7 +95,15 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
     saved_items: list[NewsItem] = []
 
     for source in sources:
-        feed = await fetch_rss_feed(source.url)
+        try:
+            feed = await fetch_rss_feed(source.url)
+        except Exception:
+            # Изоляция сбоев (Fault Isolation): недоступность одного сайта не должна
+            # прерывать сбор новостей с остальных рабочих источников в этом цикле.
+            logger.exception("Не удалось загрузить RSS-источник '%s' (%s)", source.name, source.url)
+            continue
+
+        # Язык всего фида используем как запасной (hint_lang), если у записи нет своего тега.
         feed_lang = feed.feed.get("language")
 
         for entry in feed.entries:
@@ -63,6 +116,7 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
             summary = clean_html(raw_summary)
             entry_lang = entry.get("language") or feed_lang
 
+            # Единый сервисный хелпер проверяет язык, ключевые слова и уникальность в БД.
             news_item = await create_news_if_new(
                 db,
                 source_name=source.name,
@@ -76,6 +130,7 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
             if news_item is not None:
                 saved_items.append(news_item)
 
+    # Фиксируем все собранные новости одной атомарной транзакцией в конце прохода.
     if saved_items:
         await db.commit()
         for item in saved_items:

@@ -1,6 +1,7 @@
 """Тесты утилит дедупликации и асинхронного RSS-парсера сайтов."""
 
 import feedparser
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,3 +93,83 @@ async def test_parse_site_sources_filtering_and_deduplication(
 
     total_res = await db_session.execute(select(NewsItem))
     assert len(total_res.scalars().all()) == 1
+
+
+def test_compute_content_hash_strips_utm_and_tracking_params() -> None:
+    """Проверяет, что UTM-метки и порядок query-параметров не создают дубликатов."""
+    from app.utils import compute_content_hash, normalize_url
+
+    url_clean = "https://example.com/news/python-release?id=42&page=1"
+    url_with_utm = (
+        "HTTPS://Example.COM/news/python-release/"
+        "?utm_source=rss&page=1&utm_medium=feed&id=42&fbclid=abc123#comments"
+    )
+
+    assert normalize_url(url_with_utm) == url_clean
+    assert compute_content_hash("Site", "Title 1", url_clean) == compute_content_hash(
+        "Site", "Title 2", url_with_utm
+    )
+
+
+async def test_fetch_rss_feed_retries_on_transient_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Проверяет повторную попытку при временной ошибке 503 и успешный парсинг со 2-го раза."""
+    import httpx
+
+    from app.news_parser.sites import fetch_rss_feed
+
+    attempts = 0
+    sample_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>Test</title>
+    <item><title>Python 3.13</title><link>https://example.com/1</link></item>
+    </channel></rss>"""
+
+    async def fake_get(self: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        request = httpx.Request("GET", url)
+        if attempts == 1:
+            return httpx.Response(503, request=request)
+        return httpx.Response(200, text=sample_xml, request=request)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+
+    # Передаём backoff_base=0.0, чтобы не замедлять прогон тестов ожиданием.
+    feed = await fetch_rss_feed("https://example.com/rss", max_retries=2, backoff_base=0.0)
+    assert attempts == 2
+    assert len(feed.entries) == 1
+    assert feed.entries[0]["title"] == "Python 3.13"
+
+
+async def test_parse_site_sources_isolates_failing_source(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Проверяет, что сбой одного источника не останавливает сбор с остальных рабочих сайтов."""
+    import feedparser
+
+    from app.models import Source, SourceType
+    from app.news_parser import sites
+
+    db_session.add_all(
+        [
+            Source(type=SourceType.SITE, name="Broken", url="https://broken.example/rss"),
+            Source(type=SourceType.SITE, name="Working", url="https://working.example/rss"),
+        ]
+    )
+    await db_session.commit()
+
+    async def fake_fetch(url: str, **kwargs: object) -> feedparser.FeedParserDict:
+        if "broken" in url:
+            raise RuntimeError("Connection timeout")
+        return feedparser.parse(
+            """<rss version="2.0"><channel><language>ru</language>
+            <item><title>Рабочая новость про Python</title>
+            <link>https://working.example/post-1</link></item>
+            </channel></rss>"""
+        )
+
+    monkeypatch.setattr(sites, "fetch_rss_feed", fake_fetch)
+
+    saved = await sites.parse_site_sources(db_session)
+    assert len(saved) == 1
+    assert saved[0].source == "Working"
