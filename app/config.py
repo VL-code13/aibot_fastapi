@@ -1,35 +1,37 @@
-"""Слой конфигурации (pydantic-settings): сборка адресов подключения и валидация при старте."""
+"""Конфигурация приложения на базе pydantic-settings с вычисляемыми DSN."""
 
-import json
+import sys
+from urllib.parse import quote
 
 from pydantic import Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Единый контракт настроек приложения (паттерн Single Source of Truth)."""
+    """Основные настройки подключения к БД, RabbitMQ, Redis, OpenAI и Telegram."""
 
-    # --- 1. Параметры PostgreSQL ---
+    # --- База данных PostgreSQL ---
     POSTGRES_USER: str = "aibot"
     POSTGRES_PASSWORD: str = "aibot"
     POSTGRES_DB: str = "aibot"
     POSTGRES_HOST: str = "localhost"
     POSTGRES_PORT: int = 5432
+    # Позволяет переопределить строку подключения целиком (например, для SQLite в pytest).
     CUSTOM_DATABASE_URL: str | None = None
 
-    # --- 2. Параметры RabbitMQ (Broker) ---
+    # --- Брокер задач RabbitMQ ---
     RABBITMQ_USER: str = "aibot"
     RABBITMQ_PASSWORD: str = "aibot"
     RABBITMQ_HOST: str = "localhost"
     RABBITMQ_PORT: int = 5672
     RABBITMQ_VHOST: str = "aibot"
 
-    # --- 3. Параметры Redis (Result Backend) ---
+    # --- Хранилище результатов Redis ---
     REDIS_HOST: str = "localhost"
     REDIS_PORT: int = 6379
     REDIS_DB: int = 0
 
-    # --- 4. Параметры OpenAI API ---
+    # --- Интеграция с OpenAI API ---
     OPENAI_API_KEY: str = "sk-placeholder"
     OPENAI_MODEL: str = "gpt-4o-mini"
     OPENAI_TEMPERATURE: float = Field(default=0.7, ge=0.0, le=2.0)
@@ -41,83 +43,75 @@ class Settings(BaseSettings):
         "Пиши живым, лаконичным языком без воды, структурируй текст абзацами."
     )
 
-    # --- 5. Параметры Telegram (Telethon) ---
+    # --- Интеграция с Telegram (Telethon) ---
     TG_API_ID: int = 123456
     TG_API_HASH: str = "placeholder_hash"
     TG_SESSION_NAME: str = "aibot_session"
     TG_TARGET_CHANNEL: str = "@your_target_channel"
 
-    # --- 6. Параметры парсинга, фильтрации и расписания ---
+    # --- Параметры парсинга, планировщика и безопасности ---
     LOG_LEVEL: str = "INFO"
-    PARSE_LIMIT: int = Field(default=20, ge=1, le=100)
+    PARSE_LIMIT: int = Field(default=20, ge=1, le=200)
     PARSE_SINCE_HOURS: int = Field(default=24, ge=1, le=168)
-    HTTP_TIMEOUT: float = Field(default=15.0, ge=1.0, le=60.0)
+    HTTP_TIMEOUT: float = Field(default=15.0, ge=1.0, le=120.0)
     DEDUP_TTL_DAYS: int = Field(default=7, ge=1, le=365)
     ALLOWED_LANGUAGES: list[str] = ["ru", "en"]
     COLLECT_INTERVAL_MINUTES: int = Field(default=30, ge=1, le=1440)
-
-    @field_validator("CUSTOM_DATABASE_URL")
-    @classmethod
-    def validate_custom_db_url(cls, v: str | None) -> str | None:
-        """Fail-fast проверка: разрешаем только асинхронные драйверы (asyncpg или aiosqlite)."""
-        if v is not None and not v.startswith(("postgresql+asyncpg://", "sqlite+aiosqlite://")):
-            raise ValueError(
-                "CUSTOM_DATABASE_URL должна начинаться с 'postgresql+asyncpg://' "
-                "или 'sqlite+aiosqlite://'"
-            )
-        return v
+    # Секретный ключ для защиты модифицирующих эндпоинтов (POST / PATCH / DELETE).
+    # Если оставить пустым (""), проверка ключа отключается для удобства локальной разработки.
+    API_SECRET_KEY: str = ""
 
     @field_validator("ALLOWED_LANGUAGES", mode="before")
     @classmethod
     def parse_allowed_languages(cls, v: str | list[str]) -> list[str]:
-        """Поддерживает форматы ALLOWED_LANGUAGES=ru,en и ALLOWED_LANGUAGES=["ru","en"]."""
+        """Позволяет задавать языки в .env и как JSON-список, и через запятую (ru,en)."""
         if isinstance(v, str):
-            raw = v.strip()
-            if not raw:
+            v = v.strip()
+            if not v:
                 return []
-            if raw.startswith("["):
-                parsed = json.loads(raw)
-                return [str(lang).strip().lower() for lang in parsed if str(lang).strip()]
-            return [lang.strip().lower() for lang in raw.split(",") if lang.strip()]
+            if not v.startswith("["):
+                return [lang.strip().lower() for lang in v.split(",") if lang.strip()]
         return v
 
-    @property
-    def DEBUG(self) -> bool:
-        """Вычисляет булев флаг отладки из LOG_LEVEL для совместимости с setup_logging()."""
-        return self.LOG_LEVEL.strip().upper() == "DEBUG"
-
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def DATABASE_URL(self) -> str:
-        """Возвращает строку подключения к БД для SQLAlchemy (asyncpg по умолчанию)."""
+        """Собирает асинхронный DSN для SQLAlchemy (asyncpg) из атомарных переменных."""
         if self.CUSTOM_DATABASE_URL:
             return self.CUSTOM_DATABASE_URL
+        user = quote(self.POSTGRES_USER, safe="")
+        password = quote(self.POSTGRES_PASSWORD, safe="")
         return (
-            f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"postgresql+asyncpg://{user}:{password}"
             f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
         )
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def CELERY_BROKER_URL(self) -> str:
-        """Возвращает AMQP-адрес брокера RabbitMQ для отправки и получения задач."""
-        return (
-            f"amqp://{self.RABBITMQ_USER}:{self.RABBITMQ_PASSWORD}"
-            f"@{self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/{self.RABBITMQ_VHOST}"
-        )
+        """Собирает AMQP URL для подключения Celery к RabbitMQ с учётом виртуального хоста."""
+        user = quote(self.RABBITMQ_USER, safe="")
+        password = quote(self.RABBITMQ_PASSWORD, safe="")
+        vhost = quote(self.RABBITMQ_VHOST, safe="")
+        return f"amqp://{user}:{password}@{self.RABBITMQ_HOST}:{self.RABBITMQ_PORT}/{vhost}"
 
-    @computed_field
+    @computed_field  # type: ignore[prop-decorator]
     @property
     def REDIS_URL(self) -> str:
-        """Возвращает адрес Redis для хранения промежуточных результатов цепочек Celery."""
+        """Собирает URL для подключения Redis в качестве хранилища результатов Celery."""
         return f"redis://{self.REDIS_HOST}:{self.REDIS_PORT}/{self.REDIS_DB}"
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def DEBUG(self) -> bool:
+        """Возвращает True, если уровень логирования установлен в DEBUG."""
+        return self.LOG_LEVEL.upper() == "DEBUG"
+
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=".env" if "pytest" not in sys.modules else None,
         env_file_encoding="utf-8",
         extra="ignore",
         env_ignore_empty=True,
-        enable_decoding=False,
     )
 
 

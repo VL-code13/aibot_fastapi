@@ -1,8 +1,10 @@
-"""Слой REST API (FastAPI): маршрутизация, валидация контрактов и управление транзакциями."""
+"""Слой REST API (FastAPI): маршрутизация, авторизация по API-ключу и управление транзакциями."""
 
 import asyncio
+import secrets
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Security, status
+from fastapi.security import APIKeyHeader
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -21,12 +23,35 @@ from app.api.schemas import (
     SourceOut,
     SourceUpdate,
 )
+from app.config import settings
 from app.database import get_db
 from app.models import Keyword, NewsItem, Post, PostStatus, Source
 from app.tasks import collect_sites_task, collect_telegram_task
 
 # Единый роутер с префиксом /api группирует все маршруты в Swagger (/docs).
 router = APIRouter(prefix="/api")
+
+# Схема безопасности OpenAPI: добавляет поддержку заголовка X-API-Key и кнопку Authorize в /docs.
+# auto_error=False позволяет нам самим решить, требовать ли ключ (если API_SECRET_KEY пуст — нет).
+_api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
+
+
+def verify_api_key(api_key: str | None = Security(_api_key_header)) -> None:
+    """Проверяет заголовок X-API-Key для защищённых (изменяющих состояние) эндпоинтов.
+
+    Если в конфигурации settings.API_SECRET_KEY не задан (пустая строка), проверка пропускается,
+    чтобы не усложнять локальный запуск и существующие тесты.
+    """
+    expected_key = settings.API_SECRET_KEY.strip()
+    if not expected_key:
+        return
+
+    # secrets.compare_digest выполняет сравнение за константное время (защита от timing-атак).
+    if not api_key or not secrets.compare_digest(api_key, expected_key):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Недействительный или отсутствующий заголовок X-API-Key",
+        )
 
 
 def get_ai_client() -> OpenAIGeneratorClient:
@@ -53,6 +78,7 @@ async def list_sources(db: AsyncSession = Depends(get_db)) -> list[Source]:
     status_code=status.HTTP_201_CREATED,
     summary="Добавить новый источник новостей",
     tags=["Sources"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db)) -> Source:
     """Создаёт источник новостей; дубликаты URL перехватываются глобальным handler в main.py."""
@@ -68,6 +94,7 @@ async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db
     response_model=SourceOut,
     summary="Обновить параметры источника",
     tags=["Sources"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def update_source(
     source_id: int,
@@ -93,6 +120,7 @@ async def update_source(
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Удалить источник новостей",
     tags=["Sources"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def delete_source(source_id: int, db: AsyncSession = Depends(get_db)) -> None:
     """Удаляет источник новостей по первичному ключу."""
@@ -123,6 +151,7 @@ async def list_keywords(db: AsyncSession = Depends(get_db)) -> list[Keyword]:
     status_code=status.HTTP_201_CREATED,
     summary="Добавить ключевое слово",
     tags=["Keywords"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_db)) -> Keyword:
     """Нормализует слово в нижний регистр (исключение дублей по регистру) и сохраняет в БД."""
@@ -145,6 +174,7 @@ async def create_keyword(payload: KeywordCreate, db: AsyncSession = Depends(get_
     status_code=status.HTTP_204_NO_CONTENT,
     summary="Удалить ключевое слово",
     tags=["Keywords"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) -> None:
     """Удаляет ключевое слово из фильтра по первичному ключу."""
@@ -218,6 +248,7 @@ async def list_failed_posts(
     status_code=status.HTTP_202_ACCEPTED,
     summary="Запустить фоновый сбор новостей вручную",
     tags=["Collection"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def trigger_news_collection(
     # default_factory позволяет отправлять пустое тело {} (запустит сбор сайтов по умолчанию).
@@ -249,6 +280,7 @@ async def trigger_news_collection(
     status_code=status.HTTP_201_CREATED,
     summary="Сгенерировать пост для новости вручную через AI",
     tags=["Generation"],
+    dependencies=[Depends(verify_api_key)],
 )
 async def generate_post_manually(
     # default_factory позволяет вызывать эндпоинт с пустым телом {} без ошибки 422.
