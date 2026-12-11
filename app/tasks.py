@@ -1,13 +1,15 @@
-"""Фоновые задачи Celery: раздельный сбор новостей, AI-генерация, публикация и очистка БД."""
+"""Фоновые задачи Celery: сбор новостей, AI-генерация, публикация и очистка БД."""
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, Coroutine
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from celery import chain
-from sqlalchemy import delete, select
+from celery.signals import worker_process_shutdown
+from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.ai.generator import generate_post_for_news
@@ -21,26 +23,58 @@ from celery_worker import celery_app
 
 logger = logging.getLogger(__name__)
 
+# Паттерн Worker-Scoped Event Loop:
+# Вместо многократного вызова asyncio.run() (который закрывает цикл сразу после задачи и вызывает
+# RuntimeError: Event loop is closed при фоновой очистке TLS-сокетов httpx/openai) храним один
+# переиспользуемый event loop на каждый дочерний prefork-процесс воркера Celery.
+_worker_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_worker_loop() -> asyncio.AbstractEventLoop:
+    """Возвращает активный event loop процесса воркера или создаёт новый."""
+    global _worker_loop
+    if _worker_loop is None or _worker_loop.is_closed():
+        _worker_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(_worker_loop)
+    return _worker_loop
+
+
+def _run_async[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Выполняет корутину в постоянном цикле событий текущего процесса воркера."""
+    return _get_worker_loop().run_until_complete(coro)
+
+
+@worker_process_shutdown.connect
+def _close_worker_loop(**_kwargs: Any) -> None:
+    """Хук жизненного цикла Celery: закрывает event loop при остановке процесса воркера."""
+    global _worker_loop
+    if _worker_loop is not None and not _worker_loop.is_closed():
+        _worker_loop.close()
+        _worker_loop = None
+
 
 @asynccontextmanager
-async def _task_db_session() -> AsyncIterator[AsyncSession]:
-    """Создаёт изолированный пул БД на время одного вызова asyncio.run().
+async def _task_db_session() -> AsyncGenerator[AsyncSession, None]:
+    """Контекстный менеджер изолированной сессии БД для фоновой задачи.
 
-    Воркер Celery синхронный и на каждую задачу поднимает новый event loop.
-    Глобальный engine из app.database привязан к loop FastAPI, поэтому внутри задач
-    создаём локальный движок и гарантированно закрываем его в блоке finally.
+    Изолирует пул соединений задачи от глобального engine FastAPI и гарантирует
+    освобождение коннектов через engine.dispose() в блоке finally.
     """
     engine = create_async_engine(settings.DATABASE_URL, echo=False)
-    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+    session_factory = async_sessionmaker(
+        bind=engine,
+        class_=AsyncSession,
+        expire_on_commit=False,
+    )
     try:
-        async with session_factory() as session:
-            yield session
+        async with session_factory() as db:
+            yield db
     finally:
         await engine.dispose()
 
 
 async def _run_collect_sites() -> list[str]:
-    """Собирает новости только с активных RSS-сайтов (очередь default)."""
+    """Собирает новые статьи с RSS/веб-сайтов и возвращает список их UUID."""
     async with _task_db_session() as db:
         items = await parse_site_sources(db)
         new_ids = [item.id for item in items]
@@ -49,7 +83,7 @@ async def _run_collect_sites() -> list[str]:
 
 
 async def _run_collect_telegram() -> list[str]:
-    """Собирает новости только из активных Telegram-каналов (очередь collect_telegram)."""
+    """Собирает новые посты из Telegram-каналов и возвращает список их UUID."""
     async with _task_db_session() as db:
         items = await parse_telegram_sources(db)
         new_ids = [item.id for item in items]
@@ -58,31 +92,20 @@ async def _run_collect_telegram() -> list[str]:
 
 
 async def _run_generate_post(news_id: str) -> int | None:
-    """Генерирует AI-пост для новости и возвращает ID поста (или None при сбое/дубле)."""
+    """Генерирует AI-пост по UUID новости и возвращает ID поста при успехе."""
     async with _task_db_session() as db:
-        # Идемпотентность при task_acks_late=True: при повторе задачи не тратим токены OpenAI.
-        existing = await db.execute(
-            select(Post).where(Post.news_id == news_id, Post.status != PostStatus.FAILED)
-        )
-        existing_post = existing.scalar_one_or_none()
-        if existing_post is not None:
-            return existing_post.id
-
         news = await db.get(NewsItem, news_id)
         if not news:
             logger.warning("Новость id=%s не найдена для генерации.", news_id)
             return None
 
-        post = await generate_post_for_news(
-            db=db,
-            news=news,
-            ai_client=OpenAIGeneratorClient(),
-        )
+        ai_client = OpenAIGeneratorClient()
+        post = await generate_post_for_news(db=db, news=news, ai_client=ai_client)
         return post.id if post.status == PostStatus.GENERATED else None
 
 
 async def _run_publish_post(post_id: int | None) -> dict[str, int | str | None]:
-    """Публикует пост в Telegram-канал; пропускает шаг, если генерация вернула None."""
+    """Публикует готовый пост в Telegram-канал и возвращает итоговый статус."""
     if post_id is None:
         return {"post_id": None, "status": "skipped"}
 
@@ -93,27 +116,30 @@ async def _run_publish_post(post_id: int | None) -> dict[str, int | str | None]:
             return {"post_id": post_id, "status": "not_found"}
 
         updated = await publish_post_to_telegram(db=db, post=post)
-        return {"post_id": post_id, "status": updated.status.value}
+        return {"post_id": post_id, "status": str(updated.status)}
 
 
 async def _run_cleanup_old_records() -> dict[str, int]:
-    """Удаляет посты и новости старше settings.DEDUP_TTL_DAYS дней."""
+    """Удаляет устаревшие посты и новости старше окна DEDUP_TTL_DAYS.
+
+    Порядок удаления важен из-за внешнего ключа FK (posts.news_id -> news_items.id):
+    сначала удаляются дочерние записи Post, затем родительские NewsItem.
+    """
     cutoff = datetime.now(UTC) - timedelta(days=settings.DEDUP_TTL_DAYS)
     async with _task_db_session() as db:
-        # Находим ID устаревших новостей, чтобы сначала удалить зависимые записи из posts
-        # и не нарушить ограничение внешнего ключа (ForeignKey posts.news_id -> news_items.id).
-        old_news_subquery = select(NewsItem.id).where(NewsItem.created_at < cutoff)
-
-        deleted_posts_res = await db.execute(
-            delete(Post).where(Post.news_id.in_(old_news_subquery))
+        select_subq = (
+            NewsItem.__table__.select()
+            .with_only_columns(NewsItem.id)
+            .where(NewsItem.created_at < cutoff)
         )
-        deleted_news_res = await db.execute(delete(NewsItem).where(NewsItem.created_at < cutoff))
+        deleted_posts_res = await db.execute(delete(Post).where(Post.news_id.in_(select_subq)))
+        deleted_news_res = await db.execute(delete(NewsItem).where(NewsItem.id.in_(select_subq)))
         await db.commit()
 
         deleted_posts = deleted_posts_res.rowcount or 0
         deleted_news = deleted_news_res.rowcount or 0
         logger.info(
-            "Очистка БД (TTL=%d дн.): удалено постов=%d, новостей=%d",
+            "Очистка БД по TTL (%d дн.): удалено постов=%d, новостей=%d",
             settings.DEDUP_TTL_DAYS,
             deleted_posts,
             deleted_news,
@@ -121,16 +147,12 @@ async def _run_cleanup_old_records() -> dict[str, int]:
         return {"deleted_posts": deleted_posts, "deleted_news": deleted_news}
 
 
-# --- Публичные задачи Celery (точки входа для Beat и очередей RabbitMQ) ---
-
-
 @celery_app.task(name="app.tasks.collect_sites_task")
 def collect_sites_task() -> list[str]:
-    """Очередь default: парсит RSS-сайты и запускает цепочки генерация -> публикация."""
-    new_ids = asyncio.run(_run_collect_sites())
+    """Очередь default: парсит RSS-сайты и ставит конвейеры генерации/публикации."""
+    new_ids = _run_async(_run_collect_sites())
     for news_id in new_ids:
-        # Паттерн Pipeline (chain): результат generate_post_task (post_id: int | None)
-        # автоматически передаётся первым аргументом в publish_post_task.
+        # Паттерн Pipes & Filters: выход generate_post_task (int | None) передаётся дальше
         chain(generate_post_task.s(news_id), publish_post_task.s()).apply_async()
     return new_ids
 
@@ -138,7 +160,7 @@ def collect_sites_task() -> list[str]:
 @celery_app.task(name="app.tasks.collect_telegram_task")
 def collect_telegram_task() -> list[str]:
     """Очередь collect_telegram (concurrency=1): читает TG-каналы без блокировки сессии."""
-    new_ids = asyncio.run(_run_collect_telegram())
+    new_ids = _run_async(_run_collect_telegram())
     for news_id in new_ids:
         chain(generate_post_task.s(news_id), publish_post_task.s()).apply_async()
     return new_ids
@@ -146,17 +168,17 @@ def collect_telegram_task() -> list[str]:
 
 @celery_app.task(name="app.tasks.generate_post_task")
 def generate_post_task(news_id: str) -> int | None:
-    """Этап 2 цепочки: генерация текста через OpenAI. Возвращает post_id для следующего шага."""
-    return asyncio.run(_run_generate_post(news_id))
+    """Звено 1 цепочки: генерирует пост и возвращает его ID для следующего шага."""
+    return _run_async(_run_generate_post(news_id))
 
 
 @celery_app.task(name="app.tasks.publish_post_task")
 def publish_post_task(post_id: int | None) -> dict[str, int | str | None]:
-    """Этап 3 цепочки: отправка поста в Telegram-канал по полученному post_id."""
-    return asyncio.run(_run_publish_post(post_id))
+    """Звено 2 цепочки: публикует пост или пропускает шаг, если генерация не удалась."""
+    return _run_async(_run_publish_post(post_id))
 
 
 @celery_app.task(name="app.tasks.cleanup_old_records_task")
 def cleanup_old_records_task() -> dict[str, int]:
-    """Периодическая задача очистки БД от устаревших новостей и постов по DEDUP_TTL_DAYS."""
-    return asyncio.run(_run_cleanup_old_records())
+    """Периодическая задача Celery Beat: очищает устаревшие данные по политике TTL."""
+    return _run_async(_run_cleanup_old_records())

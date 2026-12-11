@@ -45,11 +45,13 @@ class Settings(BaseSettings):
         "Пиши живым, лаконичным языком без воды, структурируй текст абзацами."
     )
 
-    # --- Интеграция с Telegram (Telethon) ---
+    # --- Интеграция с Telegram (клиентская библиотека Telethon и резервный Bot API) ---
     TG_API_ID: int = 123456
     TG_API_HASH: str = "placeholder_hash"
     TG_SESSION_NAME: str = "aibot_session"
     TG_TARGET_CHANNEL: str = "@your_target_channel"
+    TG_BOT_TOKEN: str = ""  # если заполнен, публикация идёт через @BotFather
+    TELEGRAM_DRY_RUN: bool = False  # режим проверки конвейера без отправки в сеть
 
     # --- Параметры парсинга, планировщика и безопасности ---
     LOG_LEVEL: str = "INFO"
