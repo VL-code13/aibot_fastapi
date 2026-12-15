@@ -19,6 +19,15 @@ logger = logging.getLogger(__name__)
 # Временные HTTP-ошибки сервера или лимиты запросов, при которых имеет смысл повторить запрос.
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 
+# Максимальный допустимый размер RSS/Atom ленты (5 МБ).
+# Защищает оперативную память воркера от падения (OOM), если в источник добавят огромный XML-дамп
+# или бинарный файл.
+MAX_RSS_RESPONSE_BYTES = 5 * 1024 * 1024
+
+
+class RSSResponseTooLargeError(ValueError):
+    """Исключение при превышении максимально допустимого размера RSS-ленты."""
+
 
 def _parse_published_date(entry: dict) -> datetime:
     """Преобразует кортеж времени из записи RSS в timezone-aware datetime (UTC)."""
@@ -26,6 +35,44 @@ def _parse_published_date(entry: dict) -> datetime:
     if parsed:
         return datetime(*parsed[:6], tzinfo=UTC)
     return datetime.now(UTC)
+
+
+async def _download_bounded_text(
+    client: httpx.AsyncClient,
+    url: str,
+    timeout: float,
+    limit: int | None = None,
+) -> str:
+    """Скачивает тело RSS-ленты потоком с контролем максимального размера и общего времени."""
+    limit = limit if limit is not None else MAX_RSS_RESPONSE_BYTES
+    headers = {"User-Agent": "AIBotNewsParser/0.1 (+https://github.com/VL-code13/aibot_fastapi)"}
+
+    # Общий дедлайн asyncio.timeout защищает от медленных серверов (атака Slowloris),
+    # которые отдают по 1 байту каждые несколько секунд и сбрасывают обычный read-таймаут.
+    async with asyncio.timeout(timeout):
+        async with client.stream("GET", url, headers=headers) as response:
+            response.raise_for_status()
+
+            # 1. Быстрая отсечка по заголовку Content-Length до чтения тела ответа.
+            content_length = response.headers.get("Content-Length")
+            if content_length and content_length.isdigit() and int(content_length) > limit:
+                raise RSSResponseTooLargeError(
+                    f"Размер RSS-ленты ({content_length} байт) превышает лимит {limit} байт"
+                )
+
+            # 2. Потоковое чтение чанками с контролем накопленного объёма в памяти.
+            chunks: list[bytes] = []
+            total_bytes = 0
+            async for chunk in response.aiter_bytes():
+                total_bytes += len(chunk)
+                if total_bytes > limit:
+                    raise RSSResponseTooLargeError(
+                        f"RSS-лента превысила максимальный размер {limit} байт при загрузке"
+                    )
+                chunks.append(chunk)
+
+            encoding = response.encoding or "utf-8"
+            return b"".join(chunks).decode(encoding, errors="replace")
 
 
 async def fetch_rss_feed(
@@ -41,24 +88,19 @@ async def fetch_rss_feed(
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
         for attempt in range(1, max_retries + 1):
             try:
-                response = await client.get(
-                    url,
-                    headers={
-                        "User-Agent": (
-                            "AIBotNewsParser/0.1 (+https://github.com/VL-code13/aibot_fastapi)"
-                        )
-                    },
-                )
-                response.raise_for_status()
+                raw_xml = await _download_bounded_text(client=client, url=url, timeout=timeout)
                 # feedparser — синхронный CPU-bound парсер XML; выносим его в пул потоков,
                 # чтобы не блокировать асинхронный event loop на крупных лентах.
-                return await asyncio.to_thread(feedparser.parse, response.text)
+                return await asyncio.to_thread(feedparser.parse, raw_xml)
+            except RSSResponseTooLargeError:
+                # Превышение лимита размера — постоянная проблема источника, повторы не помогут.
+                raise
             except httpx.HTTPStatusError as exc:
                 last_exc = exc
                 # Клиентские ошибки (403 Forbidden, 404 Not Found) не исправятся при повторе.
                 if exc.response.status_code not in _RETRYABLE_STATUS_CODES:
                     raise
-            except httpx.RequestError as exc:
+            except (httpx.RequestError, TimeoutError) as exc:
                 # Сетевые сбои (таймаут, обрыв соединения, DNS) считаем временными и повторяем.
                 last_exc = exc
 

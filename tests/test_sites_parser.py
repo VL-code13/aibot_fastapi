@@ -121,15 +121,19 @@ async def test_fetch_rss_feed_retries_on_transient_error(monkeypatch: pytest.Mon
     <item><title>Python 3.13</title><link>https://example.com/1</link></item>
     </channel></rss>"""
 
-    async def fake_get(self: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
+    # MockTransport перехватывает любые HTTP-запросы httpx (и get, и потоковый stream),
+    # не выпуская тест в реальный интернет.
+    def _handler(request: httpx.Request) -> httpx.Response:
         nonlocal attempts
         attempts += 1
-        request = httpx.Request("GET", url)
         if attempts == 1:
-            return httpx.Response(503, request=request)
-        return httpx.Response(200, text=sample_xml, request=request)
+            return httpx.Response(503)
+        return httpx.Response(200, text=sample_xml)
 
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    transport = httpx.MockTransport(_handler)
+    # Подменяем внутренний метод _init_transport, чтобы каждый созданный AsyncClient
+    # автоматически использовал наш тестовый MockTransport.
+    monkeypatch.setattr(httpx.AsyncClient, "_init_transport", lambda self, **kw: transport)
 
     # Передаём backoff_base=0.0, чтобы не замедлять прогон тестов ожиданием.
     feed = await fetch_rss_feed("https://example.com/rss", max_retries=2, backoff_base=0.0)
@@ -216,3 +220,38 @@ async def test_semantic_deduplication_blocks_paraphrased_news(db_session: AsyncS
         keywords=[],
     )
     assert different is not None
+
+
+async def test_fetch_rss_feed_rejects_oversized_response(monkeypatch) -> None:
+    """Проверяет, что слишком большой RSS-ответ отклоняется без переполнения памяти."""
+    from contextlib import asynccontextmanager
+
+    import httpx
+    import pytest
+
+    from app.news_parser.sites import RSSResponseTooLargeError, fetch_rss_feed
+
+    # Временно снижаем лимит с 5 МБ до 100 байт, чтобы проверить защиту на маленьком примере.
+    monkeypatch.setattr("app.news_parser.sites.MAX_RSS_RESPONSE_BYTES", 100)
+
+    # Имитируем потоковый HTTP-ответ (client.stream), который отдаёт данные частями (чанками)
+    # без заголовка Content-Length и превышает наш лимит в 100 байт.
+    class _FakeLargeStreamResponse:
+        headers: dict[str, str] = {}
+        encoding = "utf-8"
+
+        def raise_for_status(self) -> None:
+            pass
+
+        async def aiter_bytes(self):
+            yield b"x" * 60
+            yield b"x" * 60
+
+    @asynccontextmanager
+    async def _fake_stream(self, method: str, url: str, **kwargs):
+        yield _FakeLargeStreamResponse()
+
+    monkeypatch.setattr(httpx.AsyncClient, "stream", _fake_stream)
+
+    with pytest.raises(RSSResponseTooLargeError):
+        await fetch_rss_feed("https://example.com/huge-feed.xml", max_retries=3)
