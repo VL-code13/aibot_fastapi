@@ -163,3 +163,27 @@ def test_wrap_untrusted_news_truncates_oversized_article() -> None:
     inner = wrapped.split("<news_content>\n", 1)[1].removesuffix("\n</news_content>")
     assert len(inner) <= MAX_OPENAI_INPUT_CHARS
     assert inner.endswith("статьи.")
+
+
+async def test_openai_client_omits_temperature_for_reasoning_models() -> None:
+    """Проверяет, что для моделей gpt-5-* / o* не передаётся кастомный temperature."""
+    from types import SimpleNamespace
+
+    from app.ai.openai_client import OpenAIGeneratorClient
+
+    captured_kwargs: dict[str, object] = {}
+
+    class _FakeCompletions:
+        async def create(self, **kwargs: object) -> object:
+            captured_kwargs.update(kwargs)
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Готовый пост"))]
+            )
+
+    fake_sdk = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
+    ai_client = OpenAIGeneratorClient(model="gpt-5-nano", client=fake_sdk)  # type: ignore[arg-type]
+
+    result = await ai_client.generate_telegram_post("Новость про релиз Python 3.13")
+    assert result == "Готовый пост"
+    assert "max_completion_tokens" in captured_kwargs
+    assert "temperature" not in captured_kwargs

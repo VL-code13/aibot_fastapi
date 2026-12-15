@@ -104,15 +104,20 @@ class OpenAIGeneratorClient:
 
         try:
             # Передаём инструкции в роли system, а изолированные данные — в роли user.
-            response = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[
+            request_kwargs: dict[str, object] = {
+                "model": self.model,
+                "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": safe_user_prompt},
                 ],
-                temperature=settings.OPENAI_TEMPERATURE,
-                max_tokens=settings.OPENAI_MAX_TOKENS,
-            )
+                "max_completion_tokens": settings.OPENAI_MAX_TOKENS,
+            }
+            # Reasoning-модели OpenAI (gpt-5-*, o1, o3, o4) поддерживают только temperature=1,
+            # поэтому для них не передаём кастомную температуру, чтобы избежать ошибки HTTP 400.
+            if not self.model.startswith(("gpt-5", "o1", "o3", "o4")):
+                request_kwargs["temperature"] = settings.OPENAI_TEMPERATURE
+
+            response = await self.client.chat.completions.create(**request_kwargs)
         except RateLimitError as exc:
             # Оборачиваем специфичные ошибки SDK OpenAI в доменное AIGenerationError,
             # чтобы вызывающий сервис (generator.py / FastAPI / Celery) не зависел от деталей SDK.
