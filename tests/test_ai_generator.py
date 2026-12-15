@@ -53,7 +53,7 @@ async def test_openai_client_rate_limit_handling() -> None:
 
 async def test_generate_post_success_and_failure(db_session: AsyncSession) -> None:
     """Проверка сохранения постов со статусами GENERATED и FAILED в БД."""
-    news = NewsItem(
+    news_ok = NewsItem(
         content_hash="d" * 64,
         title="Вышел Pytest 9.2",
         url="https://example.com/pytest",
@@ -61,7 +61,15 @@ async def test_generate_post_success_and_failure(db_session: AsyncSession) -> No
         source="Habr",
         published_at=datetime.now(UTC),
     )
-    db_session.add(news)
+    news_err = NewsItem(
+        content_hash="c" * 64,
+        title="Сбойная новость для проверки FAILED",
+        url="https://example.com/pytest-fail",
+        summary="Описание для проверки обработки пустого ответа AI",
+        source="Habr",
+        published_at=datetime.now(UTC),
+    )
+    db_session.add_all([news_ok, news_err])
     await db_session.commit()
 
     # 1. Успешная генерация -> статус GENERATED
@@ -69,14 +77,14 @@ async def test_generate_post_success_and_failure(db_session: AsyncSession) -> No
         client=FakeAsyncOpenAI(reply_text="🚀 Вышел Pytest 9.2! Подписывайтесь на канал!")
         # type: ignore[arg-type]
     )
-    ok_post = await generate_post_for_news(db=db_session, news=news, ai_client=ok_client)
+    ok_post = await generate_post_for_news(db=db_session, news=news_ok, ai_client=ok_client)
     assert ok_post.status == PostStatus.GENERATED
     assert "Pytest 9.2" in ok_post.generated_text
 
-    # 2. Пустой ответ AI -> статус FAILED и заполненное поле error_message
+    # 2. Пустой ответ AI для новой статьи -> статус FAILED и заполненное поле error_message
     err_client = OpenAIGeneratorClient(client=FakeAsyncOpenAI(reply_text=""))
     # type: ignore[arg-type]
-    failed_post = await generate_post_for_news(db=db_session, news=news, ai_client=err_client)
+    failed_post = await generate_post_for_news(db=db_session, news=news_err, ai_client=err_client)
     assert failed_post.status == PostStatus.FAILED
     assert failed_post.error_message is not None
 
@@ -187,3 +195,47 @@ async def test_openai_client_omits_temperature_for_reasoning_models() -> None:
     assert result == "Готовый пост"
     assert "max_completion_tokens" in captured_kwargs
     assert "temperature" not in captured_kwargs
+
+
+async def test_generate_post_skips_duplicate_openai_call_if_already_generated(
+    db_session,
+) -> None:
+    """Проверяет, что повторный вызов generate_post_for_news не тратит токены OpenAI."""
+    from datetime import UTC, datetime
+
+    from app.ai.generator import generate_post_for_news
+    from app.models import NewsItem, PostStatus
+
+    news = NewsItem(
+        content_hash="f" * 64,
+        title="Тест защиты от повторной генерации",
+        url="https://example.com/concurrency-guard",
+        summary="Текст новости для проверки идемпотентности генератора",
+        source="Habr",
+        published_at=datetime.now(UTC),
+    )
+    db_session.add(news)
+    await db_session.commit()
+
+    calls_count = 0
+
+    class _CountingFakeAIClient:
+        async def generate_telegram_post(self, source_text: str) -> str:
+            nonlocal calls_count
+            calls_count += 1
+            return "Уникальный сгенерированный пост"
+
+    fake_ai = _CountingFakeAIClient()
+
+    # Первый вызов: обращается к OpenAI и сохраняет пост
+    first_post = await generate_post_for_news(db=db_session, news=news, ai_client=fake_ai)
+    # type: ignore[arg-type]
+    assert first_post.status == PostStatus.GENERATED
+    assert calls_count == 1
+
+    # Второй вызов для той же новости: возвращает существующий
+    # пост без обращения к OpenAI
+    second_post = await generate_post_for_news(db=db_session, news=news, ai_client=fake_ai)
+    # type: ignore[arg-type]
+    assert second_post.id == first_post.id
+    assert calls_count == 1

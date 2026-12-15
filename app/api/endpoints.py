@@ -28,7 +28,8 @@ from app.database import get_db
 from app.models import Keyword, NewsItem, Post, PostStatus, Source
 from app.tasks import collect_sites_task, collect_telegram_task
 
-# Единый роутер с префиксом /api группирует все маршруты в Swagger (/docs).
+# Единый роутер с префиксом /api группирует все маршруты
+# в интерактивной документации Swagger (/docs).
 router = APIRouter(prefix="/api")
 
 # Схема безопасности OpenAPI: добавляет поддержку заголовка X-API-Key и кнопку Authorize в /docs.
@@ -46,7 +47,7 @@ def verify_api_key(api_key: str | None = Security(_api_key_header)) -> None:
     if not expected_key:
         return
 
-    # secrets.compare_digest выполняет сравнение за константное время (защита от timing-атак).
+    # secrets.compare_digest сравнивает строки за фиксированное время (защита от timing-атак).
     if not api_key or not secrets.compare_digest(api_key, expected_key):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -196,11 +197,17 @@ async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) ->
     tags=["News & Posts"],
 )
 async def list_news(
+    # Пагинация (limit + offset):
+    # limit — сколько записей вернуть за один запрос (не больше 200, чтобы не перегружать сеть),
+    # offset — сколько первых записей пропустить (для перехода на 2-ю, 3-ю страницу и т. д.).
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
+    offset: int = Query(default=0, ge=0, description="Сколько первых записей пропустить"),
     db: AsyncSession = Depends(get_db),
 ) -> list[NewsItem]:
-    """Возвращает последние собранные новости с ограничением выборки (pagination limit)."""
-    result = await db.execute(select(NewsItem).order_by(NewsItem.published_at.desc()).limit(limit))
+    """Возвращает последние собранные новости с поддержкой постраничной навигации."""
+    result = await db.execute(
+        select(NewsItem).order_by(NewsItem.published_at.desc()).offset(offset).limit(limit)
+    )
     return list(result.scalars().all())
 
 
@@ -215,10 +222,11 @@ async def list_posts(
         default=None, alias="status", description="Фильтр по статусу поста"
     ),
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
+    offset: int = Query(default=0, ge=0, description="Сколько первых записей пропустить"),
     db: AsyncSession = Depends(get_db),
 ) -> list[Post]:
-    """Возвращает журнал постов с опциональной фильтрацией по статусу (State Machine)."""
-    query = select(Post).order_by(Post.id.desc()).limit(limit)
+    """Возвращает журнал постов с фильтрацией по статусу и постраничной навигацией."""
+    query = select(Post).order_by(Post.id.desc()).offset(offset).limit(limit)
     if status_filter is not None:
         query = query.where(Post.status == status_filter)
     result = await db.execute(query)
@@ -233,11 +241,16 @@ async def list_posts(
 )
 async def list_failed_posts(
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
+    offset: int = Query(default=0, ge=0, description="Сколько первых записей пропустить"),
     db: AsyncSession = Depends(get_db),
 ) -> list[Post]:
     """Выборка сбойных постов (status == FAILED) для мониторинга отказов AI и Telegram."""
     result = await db.execute(
-        select(Post).where(Post.status == PostStatus.FAILED).order_by(Post.id.desc()).limit(limit)
+        select(Post)
+        .where(Post.status == PostStatus.FAILED)
+        .order_by(Post.id.desc())
+        .offset(offset)
+        .limit(limit)
     )
     return list(result.scalars().all())
 

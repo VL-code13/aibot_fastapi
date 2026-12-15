@@ -212,3 +212,38 @@ async def test_api_key_authentication_for_mutating_endpoints(
     )
     assert ok_resp.status_code == 201
     assert ok_resp.json()["word"] == "security"
+
+
+async def test_news_and_posts_pagination_offset(client, db_session) -> None:
+    """Проверяет постраничную выборку (limit и offset) и отклонение отрицательного offset."""
+    from datetime import UTC, datetime, timedelta
+
+    from app.models import NewsItem
+
+    base_time = datetime.now(UTC)
+    for idx in range(3):
+        db_session.add(
+            NewsItem(
+                content_hash=f"{idx}" * 64,
+                title=f"Новость #{idx}",
+                url=f"https://example.com/news/{idx}",
+                summary="Текст новости",
+                source="Habr",
+                published_at=base_time + timedelta(minutes=idx),
+            )
+        )
+    await db_session.commit()
+
+    # Первая страница: 1 самая свежая новость (Новость #2)
+    resp_page1 = await client.get("/api/news/?limit=1&offset=0")
+    assert resp_page1.status_code == 200
+    assert [item["title"] for item in resp_page1.json()] == ["Новость #2"]
+
+    # Вторая страница: пропускаем 1 запись (offset=1) и получаем Новость #1
+    resp_page2 = await client.get("/api/news/?limit=1&offset=1")
+    assert resp_page2.status_code == 200
+    assert [item["title"] for item in resp_page2.json()] == ["Новость #1"]
+
+    # Некорректный отрицательный offset должен отклоняться валидацией FastAPI (422)
+    resp_invalid = await client.get("/api/news/?offset=-1")
+    assert resp_invalid.status_code == 422
