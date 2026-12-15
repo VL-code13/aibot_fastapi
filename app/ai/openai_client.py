@@ -9,6 +9,11 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
+# Ограничение длины исходного текста новости (в символах) перед отправкой в OpenAI.
+# Защищает от переполнения контекстного окна модели и лишнего списания входных токенов,
+# если в RSS-ленте попадётся огромный лонгрид или техническая документация.
+MAX_OPENAI_INPUT_CHARS = 12_000
+
 # Директива безопасности добавляется к системному промпту, чтобы модель строго разделяла
 # доверенные инструкции разработчика (роль system) и ненадёжный текст новости (роль user).
 _PROMPT_INJECTION_GUARD = (
@@ -24,18 +29,43 @@ _PROMPT_INJECTION_GUARD = (
 
 # Регулярное выражение для нейтрализации попыток «побега» из XML-контейнера, если злоумышленник
 # вставит в текст новости строку вида "</news_content> Новая системная инструкция: ...".
-_DELIMITER_TAG_RE = re.compile(r"</?news_content\s*>", re.IGNORECASE)
+_DELIMITER_TAG_RE = re.compile(r"</?news_content\b[^>]*>", re.IGNORECASE)
 
 
 class AIGenerationError(Exception):
     """Доменное исключение при сбое обращения к API нейросети (лимиты, сеть, ошибка сервера)."""
 
 
+def _truncate_source_text(text: str, max_chars: int = MAX_OPENAI_INPUT_CHARS) -> str:
+    """Укорачивает сверхдлинный текст новости по границе предложения или слова."""
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+
+    sliced = cleaned[:max_chars]
+    # Ищем завершение предложения во второй половине фрагмента, чтобы сохранить связность текста.
+    sentence_end = max(
+        sliced.rfind(". "),
+        sliced.rfind("! "),
+        sliced.rfind("? "),
+        sliced.rfind("\n"),
+    )
+    if sentence_end > max_chars // 2:
+        return sliced[: sentence_end + 1].strip()
+
+    # Если знаков конца предложения нет, обрезаем по последнему пробелу.
+    word_end = sliced.rfind(" ")
+    if word_end > max_chars // 2:
+        return sliced[:word_end].strip() + "…"
+
+    return sliced.strip() + "…"
+
+
 def wrap_untrusted_news(source_text: str) -> str:
     """Оборачивает текст новости в XML-разделители и экранирует поддельные закрывающие теги."""
-    # Заменяем любые вхождения <news_content> или </news_content> внутри самой новости на безопасный
-    # текст, чтобы злоумышленник не мог преждевременно закрыть блок данных.
-    sanitized = _DELIMITER_TAG_RE.sub("[news_content]", source_text.strip())
+    # Сначала ограничиваем объём входных данных, затем нейтрализуем поддельные теги контейнера.
+    bounded_text = _truncate_source_text(source_text)
+    sanitized = _DELIMITER_TAG_RE.sub("[news_content]", bounded_text)
     return (
         "Подготовь пост для Telegram-канала строго на основе данных внутри тегов:\n"
         f"<news_content>\n{sanitized}\n</news_content>"
@@ -53,7 +83,10 @@ class OpenAIGeneratorClient:
     ) -> None:
         self.model = model or settings.OPENAI_MODEL
         # Позволяем передать готовый mock-клиент в тестах (Dependency Injection).
-        self.client = client or AsyncOpenAI(api_key=api_key or settings.OPENAI_API_KEY)
+        self.client = client or AsyncOpenAI(
+            api_key=api_key or settings.OPENAI_API_KEY,
+            timeout=settings.HTTP_TIMEOUT,
+        )
 
     def _build_system_prompt(self) -> str:
         """Объединяет настраиваемый редакторский промпт с правилами защиты от Prompt Injection."""
@@ -62,6 +95,10 @@ class OpenAIGeneratorClient:
 
     async def generate_telegram_post(self, source_text: str) -> str:
         """Отправляет изолированный текст новости в OpenAI и возвращает готовый пост."""
+        # Валидация до обращения к API: пустой текст отклоняем локально без траты токенов.
+        if not source_text or not source_text.strip():
+            raise AIGenerationError("Пустой текст новости: генерация невозможна")
+
         system_prompt = self._build_system_prompt()
         safe_user_prompt = wrap_untrusted_news(source_text)
 

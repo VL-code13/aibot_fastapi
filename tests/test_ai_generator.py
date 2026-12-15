@@ -146,3 +146,20 @@ async def test_openai_client_wraps_news_against_prompt_injection() -> None:
     assert user_msg["content"].count("<news_content>") == 1
     assert user_msg["content"].count("</news_content>") == 1
     assert "[news_content]" in user_msg["content"]
+
+
+def test_wrap_untrusted_news_truncates_oversized_article() -> None:
+    """Проверяет, что сверхдлинный текст обрезается до MAX_OPENAI_INPUT_CHARS без потери тегов."""
+    from app.ai.openai_client import MAX_OPENAI_INPUT_CHARS, wrap_untrusted_news
+
+    huge_article = "Это длинное предложение из технической статьи. " * 600
+    assert len(huge_article) > MAX_OPENAI_INPUT_CHARS
+
+    wrapped = wrap_untrusted_news(huge_article)
+    assert wrapped.startswith("Подготовь пост")
+    assert "<news_content>\n" in wrapped
+    assert wrapped.endswith("\n</news_content>")
+    # Проверяем, что содержимое внутри тегов не превышает заданный лимит
+    inner = wrapped.split("<news_content>\n", 1)[1].removesuffix("\n</news_content>")
+    assert len(inner) <= MAX_OPENAI_INPUT_CHARS
+    assert inner.endswith("статьи.")
