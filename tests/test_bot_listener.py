@@ -118,3 +118,40 @@ async def test_bot_commands_sources_flow(
     # 6. Удаление источника по ID
     res_del = await bot_listener.handle_command("/del_src 1")
     assert "удалён" in res_del
+
+
+@pytest.mark.asyncio
+async def test_bot_persistent_keyboard_buttons(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Проверяет срабатывание постоянных кнопок нижней клавиатуры бота."""
+
+    class _DummySessionCtx:
+        async def __aenter__(self) -> AsyncSession:
+            return db_session
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(bot_listener, "AsyncSessionLocal", lambda: _DummySessionCtx())
+
+    # 1. Кнопка «🔑 Ключевые слова»
+    res_kw = await bot_listener.handle_command(bot_listener.BTN_KEYWORDS)
+    assert "ключевых слов" in res_kw.lower()
+
+    # 2. Кнопка «📡 Источники»
+    res_src = await bot_listener.handle_command(bot_listener.BTN_SOURCES)
+    assert "источников" in res_src.lower()
+
+    # 3. Кнопка «🚀 Собрать новости»
+    mock_task = MagicMock(id="btn-collect-uuid-999")
+    with patch.object(
+        bot_listener.collect_sites_task,
+        "delay",
+        return_value=mock_task,
+    ) as mock_delay:
+        res_collect = await bot_listener.handle_command(bot_listener.BTN_COLLECT)
+
+    mock_delay.assert_called_once()
+    assert "btn-collect-uuid-999" in res_collect

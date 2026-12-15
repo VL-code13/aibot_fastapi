@@ -1,4 +1,4 @@
-"""Фоновый обработчик входящих команд Telegram-бота через Long Polling (getUpdates)."""
+"""Фоновый обработчик входящих команд и кнопок Telegram-бота через Long Polling."""
 
 import asyncio
 import logging
@@ -18,15 +18,35 @@ from app.utils import truncate_telegram_message
 
 logger = logging.getLogger(__name__)
 
-# Таймаут длинного опроса (Long Polling) в секундах:
-# сервер Telegram удерживает HTTP-соединение открытым до 30с и отвечает сразу при новом сообщении
+# Таймаут длинного опроса (Long Polling) в секундах
 _POLL_TIMEOUT = 30
+
+# Тексты постоянных кнопок нижней клавиатуры (ReplyKeyboardMarkup)
+BTN_KEYWORDS = "🔑 Ключевые слова"
+BTN_SOURCES = "📡 Источники"
+BTN_COLLECT = "🚀 Собрать новости"
+
+# Соответствие текста кнопки слэш-команде
+_BUTTON_TO_COMMAND: dict[str, str] = {
+    BTN_KEYWORDS: "/list_kw",
+    BTN_SOURCES: "/list_src",
+    BTN_COLLECT: "/collect",
+}
+
+# Постоянная нижняя клавиатура Telegram (закрепляется под полем ввода сообщения)
+_MAIN_KEYBOARD: dict[str, object] = {
+    "keyboard": [
+        [{"text": BTN_KEYWORDS}, {"text": BTN_SOURCES}],
+        [{"text": BTN_COLLECT}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
 
 
 async def _register_bot_commands(client: httpx.AsyncClient) -> None:
     """Регистрирует список команд в синей кнопке Menu интерфейса Telegram (метод setMyCommands)."""
     url = f"https://api.telegram.org/bot{settings.TG_BOT_TOKEN}/setMyCommands"
-    # В Telegram Bot API имена команд передаются в нижнем регистре без ведущего слэша '/'.
     commands = [
         {"command": "list_src", "description": "Список источников новостей"},
         {"command": "add_src", "description": "Добавить RSS-источник"},
@@ -46,13 +66,17 @@ async def _register_bot_commands(client: httpx.AsyncClient) -> None:
 
 
 async def _send_reply(client: httpx.AsyncClient, chat_id: int, text: str) -> None:
-    """Отправляет ответное текстовое сообщение пользователю через Telegram Bot API."""
+    """Отправляет ответное сообщение и закрепляет постоянную клавиатуру в чате."""
     url = f"https://api.telegram.org/bot{settings.TG_BOT_TOKEN}/sendMessage"
     safe_text = truncate_telegram_message(text)
     try:
         response = await client.post(
             url,
-            json={"chat_id": chat_id, "text": safe_text},
+            json={
+                "chat_id": chat_id,
+                "text": safe_text,
+                "reply_markup": _MAIN_KEYBOARD,
+            },
             timeout=10.0,
         )
         response.raise_for_status()
@@ -61,14 +85,19 @@ async def _send_reply(client: httpx.AsyncClient, chat_id: int, text: str) -> Non
 
 
 async def handle_command(text: str) -> str:
-    """Разбирает команду администратора, выполняет действие в БД/Celery и возвращает ответ."""
-    parts = text.strip().split(maxsplit=1)
+    """Разбирает команду или нажатие постоянной кнопки и возвращает ответ."""
+    cleaned = text.strip()
+    # Если пользователь нажал на постоянную кнопку — преобразуем её текст в команду.
+    normalized_text = _BUTTON_TO_COMMAND.get(cleaned, cleaned)
+
+    parts = normalized_text.split(maxsplit=1)
     command = parts[0].lower().split("@")[0]
     arg = parts[1].strip() if len(parts) > 1 else ""
 
     if command in ("/start", "/help"):
         return (
             "🤖 Управление ботом AI News Publisher:\n\n"
+            "Используйте кнопки внизу экрана или команды:\n\n"
             "📡 Источники новостей:\n"
             "/list_src — список всех источников\n"
             "/add_src <url> [название] — добавить RSS-ленту\n"
@@ -101,12 +130,9 @@ async def handle_command(text: str) -> str:
             )
         src_parts = arg.split(maxsplit=1)
         raw_url = src_parts[0].strip()
-        # Если название не передано вторым аргументом — извлекаем домен из ссылки.
         parsed_host = urlparse(raw_url).netloc or raw_url
         name = src_parts[1].strip() if len(src_parts) > 1 else parsed_host
 
-        # Переиспользуем Pydantic-схему SourceCreate, чтобы автоматически сработали
-        # проверка формата URL и защита от SSRF (блокировка localhost / внутренних IP).
         try:
             validated = SourceCreate(
                 type=SourceType.SITE,
@@ -177,7 +203,7 @@ async def handle_command(text: str) -> str:
         task = await asyncio.to_thread(collect_sites_task.delay)
         return f"🚀 Сбор новостей запущен в фоне.\nID задачи: {task.id}"
 
-    return "🤔 Неизвестная команда. Отправьте /help для просмотра доступных команд."
+    return "🤔 Неизвестная команда. Нажмите кнопку внизу или отправьте /help."
 
 
 async def run_polling_loop() -> None:
@@ -222,7 +248,8 @@ async def run_polling_loop() -> None:
                         await _send_reply(client, chat_id, "⛔ Доступ запрещён.")
                         continue
 
-                    if text.startswith("/"):
+                    # Обрабатываем как слэш-команды (/...), так и нажатия постоянных кнопок
+                    if text.startswith("/") or text.strip() in _BUTTON_TO_COMMAND:
                         reply_text = await handle_command(text)
                         await _send_reply(client, chat_id, reply_text)
 
