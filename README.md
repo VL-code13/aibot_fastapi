@@ -1,6 +1,6 @@
 # AI Telegram Post Generator (`aibot_fastapi`)
 
-Автоматизированный асинхронный сервис для сбора новостей из веб-источников (RSS/Atom) и публичных Telegram-каналов, фильтрации по языку и ключевым словам, генерации постов с помощью OpenAI API и публикации в Telegram-канал (через Bot API `@BotFather`, клиентский Telethon или в режиме `TELEGRAM_DRY_RUN`).
+Автоматизированный асинхронный сервис для сбора новостей из веб-источников (RSS/Atom) и Telegram-каналов, двухуровневой дедупликации (SHA-256 + семантический TF-IDF), фильтрации по языку и ключевым словам, генерации постов с помощью OpenAI API и публикации в Telegram-канал через официальный **Telegram Bot API (`@BotFather`)**.
 
 ---
 
@@ -10,44 +10,45 @@
 ┌───────────────────┐      HTTP / REST (X-API-Key)      ┌────────────────────────────┐
 │  Клиент / Swagger │ ────────────────────────────────► │  FastAPI (app/main.py)     │
 └───────────────────┘                                   │  • CRUD источников и слов  │
-                                                        │  • /api/collect/, /generate │
-                                                        │  • /health, /posts/errors   │
-                                                        └─────────────┬──────────────┘
-                                                                      │
-┌───────────────────┐      Расписание (Celery Beat)                   ▼
-│   Celery Beat     │ ────────────────────────────────► ┌────────────────────────────┐
-│  • Сбор (30 мин)  │                                   │   RabbitMQ (Broker)        │
-│  • Очистка (03:00)│                                   │  • default (сайты, AI, TG) │
-└───────────────────┘                                   │  • collect_telegram (c=1)  │
-                                                        └──────┬──────────────┬──────┘
-                                                               │              │
+                                                        │  • Пагинация limit/offset  │
+┌───────────────────┐      Long Polling (Bot API)       │  • /api/collect/, /generate │
+│  Telegram Admin   │ ◄───────────────────────────────► └─────────────┬──────────────┘
+│  (/add_kw, /list) │   bot-listener (bot_listener.py)                │
+└───────────────────┘                                                 ▼
+                                                        ┌────────────────────────────┐
+┌───────────────────┐      Расписание (Celery Beat)     │   RabbitMQ (Broker)        │
+│   Celery Beat     │ ────────────────────────────────► │  • default (сайты, AI, TG) │
+│  • Сбор (30 мин)  │                                   │  • collect_telegram (c=1)  │
+│  • Очистка (03:00)│                                   └──────┬──────────────┬──────┘
+└───────────────────┘                                          │              │
                        ┌───────────────────────────────────────┘              │
                        ▼                                                      ▼
         ┌─────────────────────────────┐                        ┌─────────────────────────────┐
         │   Celery Worker (default)   │                        │ Celery Worker (tg, c=1)     │
-        │  • RSS парсер (httpx)       │                        │  • Telethon MTProto парсер  │
+        │  • Потоковый RSS парсер     │                        │  • Опциональный Telethon    │
         │  • OpenAI генерация (chain) │                        │  • Изоляция сессии (.session)│
-        │  • Публикация в Telegram    │                        └──────────────┬──────────────┘
+        │  • Публикация (15/m + 429)  │                        └──────────────┬──────────────┘
         └──────────────┬──────────────┘                                       │
                        │                                                      │
                        ▼                                                      ▼
         ┌─────────────────────────────┐                        ┌─────────────────────────────┐
         │   PostgreSQL 16 (Async)     │                        │   Redis 7 (Result Backend)  │
         │  • SQLAlchemy 2.0 + Alembic │                        │  • Состояния celery.chain   │
-        │  • SHA-256 дедупликация     │                        └─────────────────────────────┘
+        │  • Блокировка FOR UPDATE    │                        └─────────────────────────────┘
         └─────────────────────────────┘
 ```
 
-* **Гибридный брокер задач (RabbitMQ + Redis):** RabbitMQ обеспечивает надёжную доставку сообщений с подтверждением после выполнения (`acks_late`), а Redis хранит промежуточные результаты цепочек `celery.chain`.
-* **Изоляция сессии Telethon:** парсинг Telegram-каналов вынесен в отдельную очередь `collect_telegram` с `concurrency=1`, что исключает блокировку файла сессии SQLite (`database is locked`).
-* **Гибкая стратегия публикации в Telegram:** поддерживаются отправка через официального бота (`TG_BOT_TOKEN` от `@BotFather` без необходимости регистрации на `my.telegram.org`), клиентский MTProto (`Telethon`) и режим отладки (`TELEGRAM_DRY_RUN=True`).
-* **Безопасность приложения и инфраструктуры:**
-  * Опциональная авторизация модифицирующих запросов (`POST`, `PATCH`, `DELETE`) по заголовку `X-API-Key` (`secrets.compare_digest`).
-  * Защита от **SSRF** при добавлении источников (блокировка `localhost`, внутренних имён Docker и приватных IP-диапазонов).
-  * Защита от **Prompt Injection** при AI-генерации (изоляция входного текста новости в XML-тегах `<news_content>...</news_content>` и санитизация закрывающих тегов).
-  * Отключение публичной документации (`/docs`, `/openapi.json`) в продакшн-режиме (`DEBUG=False`), добавление HTTP Security Headers.
+* **Работа через официального бота (`@BotFather`):** для публикации постов и интерактивного управления ботом (`/list_kw`, `/add_kw`, `/del_kw`, `/collect`) регистрация приложения на `my.telegram.org` не требуется.
+* **Гибридный брокер задач (RabbitMQ + Redis):** RabbitMQ обеспечивает надёжную доставку задач с подтверждением после выполнения (`acks_late`), а Redis хранит промежуточные результаты цепочек `celery.chain`.
+* **Защита от флуд-лимитов и дублей:**
+  * Ограничение скорости отправки в Telegram (`rate_limit="15/m"`) + обработка `HTTP 429 Too Many Requests` с ожиданием `Retry-After`.
+  * Блокировка строки новости в PostgreSQL (`SELECT ... FOR UPDATE`) и проверка статуса в `generate_post_for_news` исключают повторные платные вызовы OpenAI при параллельных запросах.
+  * Двухуровневый антидубль: точное совпадение SHA-256 от канонизированного URL/заголовка + семантическая фильтрация пересказов по косинусному сходству TF-IDF (`SEMANTIC_SIMILARITY_THRESHOLD`).
+* **Защита от сетевых и LLM-угроз:**
+  * Потоковое скачивание RSS-лент с ограничением размера ответа (`5 МБ`) и общим дедлайном против зависаний (Slowloris).
+  * Защита от **SSRF** при добавлении источников (блокировка `localhost`, внутренних имён Docker и приватных IP).
+  * Защита от **Prompt Injection** и переполнения контекста при AI-генерации (обрезка до `12 000` символов, изоляция в тегах `<news_content>`).
   * Запуск Docker-контейнеров от непривилегированного пользователя `appuser` (`UID 1001`) и привязка портов БД, RabbitMQ и Redis исключительно к `127.0.0.1`.
-* **Контроль роста базы данных:** ежедневная фоновая задача Celery Beat в 03:00 UTC удаляет устаревшие новости и посты старше `DEDUP_TTL_DAYS` дней.
 
 ---
 
@@ -56,10 +57,10 @@
 * **Web API:** FastAPI, Pydantic v2, Uvicorn
 * **База данных и миграции:** PostgreSQL 16, SQLAlchemy 2.0 (`asyncpg`), Alembic
 * **Очередь задач и планировщик:** Celery 5, Celery Beat, RabbitMQ 3, Redis 7
-* **AI-генерация:** OpenAI API (`AsyncOpenAI`)
-* **Интеграция с Telegram:** Bot API (`httpx`), Telethon (MTProto)
-* **Парсинг и фильтрация:** `httpx`, `feedparser`, `langdetect`
-* **Управление зависимостями и качество кода:** `uv`, `requirements.txt`, `pytest`, `pytest-cov`, `ruff`, `flake8`
+* **AI-генерация:** OpenAI API (`AsyncOpenAI`, поддержка классических и reasoning-моделей)
+* **Интеграция с Telegram:** Telegram Bot API (`httpx`, Long Polling), опционально Telethon (MTProto)
+* **Парсинг и фильтрация:** `httpx`, `feedparser`, `langdetect`, `scikit-learn` / TF-IDF
+* **Управление зависимостями и качество кода:** `uv`, `requirements.txt`, `pytest` (41 тест), `ruff`, `flake8`
 
 ---
 
@@ -67,36 +68,34 @@
 
 ```text
 aibot_fastapi/
-├── .github/
-│   └── workflows/
-│       └── ci.yml               # CI/CD пайплайн GitHub Actions (ruff, flake8, pytest)
+├── .github/workflows/ci.yml     # CI/CD пайплайн GitHub Actions (ruff, flake8, pytest)
 ├── alembic/                     # Асинхронные миграции базы данных (Alembic)
 ├── app/
 │   ├── ai/
-│   │   ├── generator.py         # Сервис генерации и сохранения постов (GENERATED / FAILED)
+│   │   ├── generator.py         # Генератор постов с блокировкой FOR UPDATE от гонок
 │   │   └── openai_client.py     # Клиент OpenAI API с защитой от Prompt Injection
 │   ├── api/
-│   │   ├── endpoints.py         # REST API эндпоинты (X-API-Key, ручной сбор и генерация)
+│   │   ├── endpoints.py         # REST API эндпоинты (X-API-Key, пагинация limit/offset)
 │   │   └── schemas.py           # Pydantic-схемы валидации и фильтр от SSRF
 │   ├── news_parser/
-│   │   ├── service.py           # Общая фильтрация (свежесть, язык, слова) и дедупликация
-│   │   ├── sites.py             # Асинхронный RSS/Atom парсер с retry и очисткой UTM-меток
-│   │   └── telegram.py          # Парсер публичных Telegram-каналов (Telethon)
+│   │   ├── service.py           # Фильтрация (свежесть, язык, слова) и TF-IDF антидубль
+│   │   ├── sites.py             # Потоковый RSS/Atom парсер с лимитом 5 МБ и retry
+│   │   └── telegram.py          # Опциональный парсер публичных TG-каналов (Telethon)
 │   ├── telegram/
-│   │   ├── bot.py               # Фабрика клиента Telethon (create_telegram_client)
-│   │   └── publisher.py         # Публикация постов (Bot API / Telethon / Dry Run)
+│   │   ├── bot.py               # Фабрика клиента Telethon (для опционального MTProto)
+│   │   ├── bot_listener.py      # Интерактивный Telegram-бот (/list_kw, /add_kw, /collect)
+│   │   └── publisher.py         # Публикация постов (Bot API / Dry Run / Telethon)
 │   ├── config.py                # Конфигурация приложения (pydantic-settings)
-│   ├── database.py              # Асинхронный движок, сессии SQLAlchemy и откат транзакций
+│   ├── database.py              # Асинхронный движок и сессии SQLAlchemy
 │   ├── logging_config.py        # Единая настройка логирования
 │   ├── main.py                  # Точка входа FastAPI, Security Headers, /health
 │   ├── models.py                # ORM-модели: Source, Keyword, NewsItem, Post
 │   ├── tasks.py                 # Фоновые задачи Celery, цепочки и очистка БД по TTL
-│   └── utils.py                 # Очистка HTML, канонизация URL, SHA-256 хеш, фильтры
-├── tests/                       # Модульные и интеграционные тесты (pytest)
-├── alembic.ini                  # Конфигурация Alembic
+│   └── utils.py                 # Очистка HTML, канонизация URL, SHA-256, обрезка 4096 симв.
+├── tests/                       # Модульные и интеграционные тесты (41 тест pytest)
 ├── celery_worker.py             # Настройка Celery Worker, очередей RabbitMQ и Beat
-├── docker-compose.yml           # Оркестрация API, PostgreSQL, RabbitMQ, Redis, Worker и Beat
-├── Dockerfile                   # Образ Python 3.12 (пользователь appuser, uv / pip)
+├── docker-compose.yml           # Оркестрация API, БД, RabbitMQ, Redis, Worker, Beat и Bot
+├── Dockerfile                   # Образ Python 3.12 (пользователь appuser, uv + requirements.txt)
 ├── Makefile                     # Команды разработки, тестирования, линтинга и экспорта
 ├── pyproject.toml               # Конфигурация проекта и зависимостей (uv / ruff)
 ├── uv.lock                      # Lock-файл точных версий пакетов для uv
@@ -105,11 +104,30 @@ aibot_fastapi/
 
 ---
 
-## Быстрый старт
+## Пошаговый запуск проекта (рекомендуемый способ)
 
-### 1. Подготовка переменных окружения
+Наиболее правильный и надёжный способ развёртывания — через **Docker Compose** с подключением официального бота Telegram (`@BotFather`). Регистрация приложения на `my.telegram.org` **не требуется**.
 
-Склонируйте репозиторий и создайте файл `.env` на основе шаблона `.env.example`:
+### Шаг 1. Создание и настройка Telegram-бота через `@BotFather`
+
+1. Откройте в Telegram официального бота **[@BotFather](https://t.me/BotFather)** и отправьте команду `/newbot`.
+2. Укажите отображаемое имя бота (например, `AI News Publisher`) и уникальный username, оканчивающийся на `bot` (например, `my_aibot_news_bot`).
+3. Скопируйте выданный HTTP API-токен вида `7123456789:AAH...` — это ваш `TG_BOT_TOKEN`.
+4. Настройте базовую безопасность бота в `@BotFather`:
+   * `/setjoingroups` → выберите бота → `Disable` (запрет добавления в посторонние группы);
+   * `/setprivacy` → выберите бота → `Enable`.
+5. **Подключите бота к целевому каналу:**
+   * Создайте или откройте ваш Telegram-канал (`MyNewsDigest`).
+   * Зайдите в **Управление каналом → Администраторы → Добавить администратора**, найдите своего бота по `@username` и выдайте ему **только одно право — «Публикация сообщений»** (*Post Messages*).
+   * Определите значение `TG_TARGET_CHANNEL`:
+     * если канал **публичный** — укажите его `@username` (например, `@my_news_digest`);
+     * если канал **приватный (частный)** — откройте канал в Telegram Web (`web.telegram.org/k/#-5821171128`) и добавьте префикс `-100` перед цифрами после `#-` (например, `-1005821171128`).
+6. **Узнайте свой Telegram User ID для управления ботом:**
+   * Напишите любое сообщение боту **[@userinfobot](https://t.me/userinfobot)** и скопируйте ваш числовой `Id` (например, `123456789`) для переменной `TG_ADMIN_IDS`. Только пользователи из этого списка смогут менять ключевые слова и запускать сбор новостей из чата с ботом.
+
+---
+
+### Шаг 2. Клонирование репозитория и настройка `.env`
 
 ```bash
 git clone https://github.com/VL-code13/aibot_fastapi.git
@@ -117,63 +135,88 @@ cd aibot_fastapi
 cp .env.example .env
 ```
 
-Заполните в `.env` ключевые параметры:
-* `OPENAI_API_KEY` — ваш ключ OpenAI API;
-* `TG_TARGET_CHANNEL` — `@username` или числовой ID вашего Telegram-канала;
-* `DEBUG=True` — если планируете открывать интерактивную документацию Swagger UI (`/docs`) локально;
-* `API_SECRET_KEY` — опциональный секретный ключ для защиты `POST`/`PATCH`/`DELETE` эндпоинтов.
+Откройте файл `.env` и заполните обязательные параметры (без кавычек и лишних пробелов в конце строк):
 
-#### Варианты подключения Telegram (выберите подходящий)
+```env
+DEBUG=True
 
-* **Вариант А — быстрый запуск через обычного бота (`@BotFather`, рекомендуется для старта):**
-  1. Создайте бота в Telegram через **@BotFather** (`/newbot`), скопируйте токен и добавьте бота администратором в целевой канал (`TG_TARGET_CHANNEL`) с правом публикации сообщений.
-  2. Укажите `TG_BOT_TOKEN` в `.env` (файл `.session` и регистрация приложения на `my.telegram.org` в этом режиме не требуются).
-  3. Для проверки всего конвейера без реальной отправки сообщений в сеть можно установить `TELEGRAM_DRY_RUN=true`.
+# Надёжные пароли для локальных контейнеров БД и брокера
+POSTGRES_USER=aibot
+POSTGRES_PASSWORD=aibot_strong_pass
+POSTGRES_DB=aibot
+RABBITMQ_USER=aibot
+RABBITMQ_PASSWORD=aibot_strong_pass
 
-* **Вариант Б — пользовательский клиент Telethon (нужен для парсинга публичных TG-каналов):**
-  Если в `.env` оставлен пустой `TG_BOT_TOKEN=`, публикация и сбор новостей из Telegram-каналов работают через MTProto-клиент. Создайте файл сессии `aibot_session.session` и назначьте права пользователю `1001:1001` (`appuser` в Docker):
+# Ключ и модель OpenAI API
+OPENAI_API_KEY=sk-proj-ваш_ключ_openai
+OPENAI_MODEL=gpt-4o-mini
 
-  ```bash
-  uv run python -c "
-  import asyncio
-  from app.telegram.bot import create_telegram_client
+# Настройки Telegram-бота (@BotFather)
+TG_BOT_TOKEN=7123456789:AAH_ваш_токен_от_BotFather
+TG_TARGET_CHANNEL=-1005821171128
+TG_ADMIN_IDS=123456789
+TELEGRAM_DRY_RUN=False
 
-  async def auth():
-      client = create_telegram_client()
-      await client.start()
-      me = await client.get_me()
-      print(f'Авторизован как: {me.first_name} (@{me.username})')
-      await client.disconnect()
-
-  asyncio.run(auth())
-  "
-  sudo chown 1001:1001 aibot_session.session
-  ```
-
-### 2. Запуск всего стека через Docker Compose (рекомендуемый способ)
-
-```bash
-# Сборка образов и запуск всех сервисов в фоновом режиме
-docker compose up -d --build
-
-# Применение миграций базы данных (если не выполнилось автоматически при старте)
-docker compose exec api alembic upgrade head
-
-# Проверка состояния контейнеров и healthcheck API
-docker compose ps
-curl http://localhost:8000/health
+# Секретный ключ для защиты изменяющих запросов REST API (POST/PATCH/DELETE)
+API_SECRET_KEY=придумайте_секретный_ключ
 ```
 
-После запуска API доступно по адресу `http://localhost:8000` (Swagger UI при `DEBUG=True` — `http://localhost:8000/docs`).
+*(Поля `TG_API_ID` и `TG_API_HASH` оставьте со значениями по умолчанию — при заполненном `TG_BOT_TOKEN` они не используются).*
 
-### 3. Локальный запуск для разработки (через `uv` или стандартный `pip`)
+---
 
-**Установка зависимостей через `uv`:**
+### Шаг 3. Сборка и запуск всех сервисов в Docker Compose
+
+1. **Соберите образы и запустите все 8 контейнеров в фоновом режиме:**
+   ```bash
+   docker compose up -d --build
+   ```
+2. **Примените миграции базы данных PostgreSQL:**
+   ```bash
+   docker compose exec api alembic upgrade head
+   ```
+3. **Проверьте здоровье всех сервисов:**
+   ```bash
+   docker compose ps
+   curl -i http://localhost:8000/health
+   ```
+   Убедитесь, что `postgres`, `rabbitmq` и `redis` находятся в статусе `healthy`, а `api`, `worker`, `worker-telegram`, `beat` и `bot-listener` — в статусе `Up`.
+
+---
+
+### Шаг 4. Первичная настройка источников и проверка работы
+
+1. **Добавьте RSS-источник новостей через REST API (или Swagger UI `http://localhost:8000/docs`):**
+   ```bash
+   curl -X POST "http://localhost:8000/api/sources/" \
+     -H "Content-Type: application/json" \
+     -H "X-API-Key: придумайте_секретный_ключ" \
+     -d '{
+       "type": "site",
+       "name": "Habr Python",
+       "url": "https://habr.com/ru/rss/hubs/python/articles/",
+       "enabled": true
+     }'
+   ```
+2. **Добавьте ключевые слова прямо через вашего Telegram-бота:**
+   * Откройте чат с вашим ботом в Telegram и нажмите кнопку **«Меню» (Menu)** слева от поля ввода.
+   * Отправьте `/add_kw python` — бот сохранит слово в PostgreSQL.
+   * Отправьте `/list_kw` — убедитесь, что слово появилось в списке.
+   * Отправьте `/collect` — бот поставит фоновую задачу сбора новостей в RabbitMQ.
+3. Через несколько секунд парсер соберёт подходящие новости, OpenAI сгенерирует пост, а бот опубликует его в ваш канал (`TG_TARGET_CHANNEL`).
+
+---
+
+## Локальный запуск для разработки (без упаковки кода в Docker)
+
+Если вы разрабатываете новые функции и хотите запускать Python-процессы напрямую на хосте:
+
+**Установка зависимостей через `uv` (рекомендуется):**
 ```bash
-uv sync
+uv sync --dev
 ```
 
-**Или установка через стандартный `venv` и `requirements.txt`:**
+**Или через стандартный `venv` и `requirements.txt`:**
 ```bash
 python3.12 -m venv .venv
 source .venv/bin/activate
@@ -183,94 +226,59 @@ pip install -r requirements.txt
 
 **Запуск инфраструктуры и сервисов:**
 ```bash
-# 1. Поднимаем PostgreSQL, RabbitMQ и Redis в Docker
+# 1. Поднимаем только PostgreSQL, RabbitMQ и Redis в Docker
 docker compose up -d postgres rabbitmq redis
 
-# 2. Применяем миграции БД и запускаем FastAPI
-alembic upgrade head
-uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+# 2. Применяем миграции БД и запускаем веб-сервер FastAPI
+uv run alembic upgrade head
+uv run uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 
-# 3. В отдельных терминалах запускаем воркеры и планировщик Celery
-celery -A celery_worker.celery_app worker -Q default -c 2 --loglevel=info
-celery -A celery_worker.celery_app worker -Q collect_telegram -c 1 --loglevel=info
-celery -A celery_worker.celery_app beat --loglevel=info
+# 3. В отдельных терминалах запускаем воркеры, планировщик и слушатель бота
+uv run celery -A celery_worker.celery_app worker -Q default -c 2 --loglevel=info
+uv run celery -A celery_worker.celery_app beat --loglevel=info
+uv run python -m app.telegram.bot_listener
 ```
 
 ---
 
-## Примеры API-запросов
+## Примеры основных API-запросов
 
 *(Если в `.env` задан `API_SECRET_KEY`, добавляйте заголовок `-H "X-API-Key: ваш_ключ"` ко всем `POST`/`PATCH`/`DELETE` запросам.)*
 
-### 1. Управление источниками новостей (`/api/sources/`)
-
-Добавить RSS-ленту сайта:
 ```bash
-curl -X POST "http://localhost:8000/api/sources/" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "type": "site",
-    "name": "Habr Python",
-    "url": "https://habr.com/ru/rss/hubs/python/articles/",
-    "enabled": true
-  }'
-```
+# Просмотр собранных новостей с постраничной навигацией (limit и offset)
+curl -X GET "http://localhost:8000/api/news/?limit=10&offset=0"
 
-Добавить публичный Telegram-канал (требуется активный файл `.session`):
-```bash
-curl -X POST "http://localhost:8000/api/sources/" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "type": "tg",
-    "name": "Telegram News",
-    "url": "@telegram",
-    "enabled": true
-  }'
-```
+# Просмотр истории опубликованных постов
+curl -X GET "http://localhost:8000/api/posts/?status=published&limit=20&offset=0"
 
-### 2. Управление ключевыми словами (`/api/keywords/`)
+# Журнал ошибок генерации и публикации
+curl -X GET "http://localhost:8000/api/posts/errors"
 
-```bash
-curl -X POST "http://localhost:8000/api/keywords/" \
-  -H "Content-Type: application/json" \
-  -d '{"word": "python"}'
-```
-
-### 3. Ручной запуск сбора новостей и AI-генерации
-
-```bash
-# Поставить задачи сбора новостей в очереди RabbitMQ (target: all | site | tg)
+# Ручной запуск сбора новостей и генерации поста
 curl -X POST "http://localhost:8000/api/collect/" \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: ваш_ключ" \
   -d '{"target": "site"}'
 
-# Сгенерировать пост для самой свежей необработанной новости
 curl -X POST "http://localhost:8000/api/generate/" \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: ваш_ключ" \
   -d '{}'
-```
-
-### 4. Просмотр новостей, опубликованных постов и журнала ошибок
-
-```bash
-curl -X GET "http://localhost:8000/api/news/?limit=10"
-curl -X GET "http://localhost:8000/api/posts/?status=published"
-curl -X GET "http://localhost:8000/api/posts/errors"
 ```
 
 ---
 
-## Тестирование и контроль качества
-
-В проекте настроены автотесты (`pytest`) и статический анализ кода (`ruff`, `flake8`), которые также автоматически запускаются в **GitHub Actions** при каждом Pull Request и пуше в `main`:
+## Тестирование, актуализация зависимостей и контроль качества
 
 ```bash
-# Запуск автоформатирования, линтеров и всех тестов одной командой
+# Запуск линтеров (ruff, flake8) и всех 41 автотестов (pytest)
 make check
 
-# Запуск тестов с подробным отчётом о покрытии кода
+# Отчёт о покрытии кода тестами
 make cov
 
-# Экспорт актуальных runtime-зависимостей в requirements.txt (без dev-пакетов)
+# Актуализация uv.lock и экспорт чистых runtime-зависимостей в requirements.txt
+uv lock
 uv export --no-dev --no-hashes -o requirements.txt
 ```
