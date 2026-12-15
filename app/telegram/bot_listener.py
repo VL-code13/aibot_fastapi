@@ -2,14 +2,17 @@
 
 import asyncio
 import logging
+from urllib.parse import urlparse
 
 import httpx
+from pydantic import ValidationError
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
+from app.api.schemas import SourceCreate
 from app.config import settings
 from app.database import AsyncSessionLocal
-from app.models import Keyword
+from app.models import Keyword, Source, SourceType
 from app.tasks import collect_sites_task
 from app.utils import truncate_telegram_message
 
@@ -25,6 +28,9 @@ async def _register_bot_commands(client: httpx.AsyncClient) -> None:
     url = f"https://api.telegram.org/bot{settings.TG_BOT_TOKEN}/setMyCommands"
     # В Telegram Bot API имена команд передаются в нижнем регистре без ведущего слэша '/'.
     commands = [
+        {"command": "list_src", "description": "Список источников новостей"},
+        {"command": "add_src", "description": "Добавить RSS-источник"},
+        {"command": "del_src", "description": "Удалить источник по ID"},
         {"command": "list_kw", "description": "Список активных ключевых слов"},
         {"command": "add_kw", "description": "Добавить ключевое слово"},
         {"command": "del_kw", "description": "Удалить ключевое слово"},
@@ -63,11 +69,76 @@ async def handle_command(text: str) -> str:
     if command in ("/start", "/help"):
         return (
             "🤖 Управление ботом AI News Publisher:\n\n"
+            "📡 Источники новостей:\n"
+            "/list_src — список всех источников\n"
+            "/add_src <url> [название] — добавить RSS-ленту\n"
+            "/del_src <id> — удалить источник по ID\n\n"
+            "🔑 Ключевые слова:\n"
             "/list_kw — список активных ключевых слов\n"
             "/add_kw <слово> — добавить ключевое слово\n"
-            "/del_kw <слово> — удалить ключевое слово\n"
+            "/del_kw <слово> — удалить ключевое слово\n\n"
+            "⚙️ Действия:\n"
             "/collect — запустить внеочередной сбор новостей с сайтов"
         )
+
+    if command == "/list_src":
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(select(Source).order_by(Source.id))
+            sources = list(result.scalars().all())
+        if not sources:
+            return "📭 Список источников пуст. Добавьте RSS-ленту командой /add_src <url>"
+        lines = []
+        for src in sources:
+            mark = "✅" if src.enabled else "⏸"
+            lines.append(f"{mark} #{src.id} [{src.type.value}] {src.name}\n   {src.url}")
+        return f"📡 Источники новостей ({len(sources)}):\n" + "\n".join(lines)
+
+    if command == "/add_src":
+        if not arg:
+            return (
+                "⚠️ Укажите ссылку на RSS-ленту после команды.\n"
+                "Пример: /add_src https://habr.com/ru/rss/articles/ Habr Все"
+            )
+        src_parts = arg.split(maxsplit=1)
+        raw_url = src_parts[0].strip()
+        # Если название не передано вторым аргументом — извлекаем домен из ссылки.
+        parsed_host = urlparse(raw_url).netloc or raw_url
+        name = src_parts[1].strip() if len(src_parts) > 1 else parsed_host
+
+        # Переиспользуем Pydantic-схему SourceCreate, чтобы автоматически сработали
+        # проверка формата URL и защита от SSRF (блокировка localhost / внутренних IP).
+        try:
+            validated = SourceCreate(
+                type=SourceType.SITE,
+                name=name,
+                url=raw_url,
+                enabled=True,
+            )
+        except ValidationError as exc:
+            first_err = exc.errors()[0].get("msg", "Некорректный адрес источника")
+            return f"⛔ Источник отклонён: {first_err}"
+
+        async with AsyncSessionLocal() as db:
+            source = Source(**validated.model_dump())
+            db.add(source)
+            try:
+                await db.commit()
+                await db.refresh(source)
+                return f"✅ Источник #{source.id} «{source.name}» добавлен:\n{source.url}"
+            except IntegrityError:
+                await db.rollback()
+                return f"ℹ️ Источник с адресом {validated.url} уже существует."
+
+    if command == "/del_src":
+        if not arg or not arg.isdigit():
+            return "⚠️ Укажите числовой ID источника. Пример: /del_src 1"
+        source_id = int(arg)
+        async with AsyncSessionLocal() as db:
+            result = await db.execute(delete(Source).where(Source.id == source_id))
+            await db.commit()
+            if result.rowcount:
+                return f"🗑 Источник #{source_id} удалён."
+            return f"❓ Источник #{source_id} не найден в базе."
 
     if command == "/list_kw":
         async with AsyncSessionLocal() as db:

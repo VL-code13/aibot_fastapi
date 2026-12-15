@@ -75,3 +75,46 @@ def test_truncate_telegram_message() -> None:
     assert truncated.endswith("…")
     # Убеждаемся, что обрезка произошла по пробелу, а не посреди слова
     assert truncated[:-1].endswith("слово")
+
+
+@pytest.mark.asyncio
+async def test_bot_commands_sources_flow(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Проверяет добавление, SSRF-блокировку, просмотр и удаление источников через команды бота."""
+
+    class _DummySessionCtx:
+        async def __aenter__(self) -> AsyncSession:
+            return db_session
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+    monkeypatch.setattr(bot_listener, "AsyncSessionLocal", lambda: _DummySessionCtx())
+
+    # 1. Изначально список источников пуст
+    res_empty = await bot_listener.handle_command("/list_src")
+    assert "пуст" in res_empty
+
+    # 2. Попытка добавить внутренний адрес отклоняется SSRF-валидатором
+    res_ssrf = await bot_listener.handle_command("/add_src http://127.0.0.1:8000/secret")
+    assert "отклонён" in res_ssrf
+
+    # 3. Успешное добавление публичной RSS-ленты с названием
+    res_add = await bot_listener.handle_command(
+        "/add_src https://habr.com/ru/rss/articles/ Habr Все"
+    )
+    assert "«Habr Все» добавлен" in res_add
+
+    # 4. Повторное добавление той же ссылки сообщает о дубликате
+    res_dup = await bot_listener.handle_command("/add_src https://habr.com/ru/rss/articles/")
+    assert "уже существует" in res_dup
+
+    # 5. Список отображает добавленный источник с ID #1
+    res_list = await bot_listener.handle_command("/list_src")
+    assert "#1 [site] Habr Все" in res_list
+
+    # 6. Удаление источника по ID
+    res_del = await bot_listener.handle_command("/del_src 1")
+    assert "удалён" in res_del
