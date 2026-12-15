@@ -1,5 +1,5 @@
 # Паттерн DRY (YAML Anchors): выносим общую конфигурацию сборки, сети и зависимостей
-# в переиспользуемый блок &app, чтобы не дублировать его в 4 сервисах.
+# в переиспользуемый блок &app, чтобы не дублировать его в 5 сервисах.
 x-app: &app
   build: .
   env_file:
@@ -95,6 +95,11 @@ services:
   beat:
     <<: *app
     command: celery -A celery_worker.celery_app beat -s /tmp/celerybeat-schedule --loglevel=info
+
+  # Фоновый слушатель команд Telegram-бота через Long Polling (getUpdates).
+  bot-listener:
+    <<: *app
+    command: python -m app.telegram.bot_listener
 
 volumes:
   pg_data:

@@ -227,3 +227,25 @@ def is_semantic_duplicate(
 
     similarity = compute_tfidf_cosine_similarity(candidate_text, existing_texts)
     return similarity >= threshold
+
+
+# Жёсткий лимит длины обычного текстового сообщения в Telegram Bot API и MTProto.
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+
+
+def truncate_telegram_message(text: str, max_length: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> str:
+    """Аккуратно обрезает текст под лимит Telegram по границе слова или строки."""
+    if len(text) <= max_length:
+        return text
+
+    # Оставляем 1 символ под знак многоточия '…'.
+    limit = max_length - 1
+    sliced = text[:limit]
+
+    # Ищем ближайший перенос строки или пробел во второй половине текста,
+    # чтобы не разрывать слово посередине.
+    split_pos = max(sliced.rfind("\n"), sliced.rfind(" "))
+    if split_pos > limit // 2:
+        sliced = sliced[:split_pos]
+
+    return sliced.rstrip() + "…"

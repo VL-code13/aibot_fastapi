@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     TG_TARGET_CHANNEL: str = "@your_target_channel"
     TG_BOT_TOKEN: str = ""  # если заполнен, публикация идёт через @BotFather
     TELEGRAM_DRY_RUN: bool = False  # режим проверки конвейера без отправки в сеть
+    # Белый список Telegram ID администраторов, которым разрешено управлять ботом через команды.
+    # NoDecode отключает JSON-парсинг по умолчанию, позволяя писать в .env: 654321,123456
+    TG_ADMIN_IDS: Annotated[list[int], NoDecode] = []
 
     # --- Параметры парсинга, планировщика и безопасности ---
     LOG_LEVEL: str = "INFO"
@@ -84,6 +87,54 @@ class Settings(BaseSettings):
                 return [str(lang).strip().lower() for lang in parsed if str(lang).strip()]
             return [lang.strip().lower() for lang in v.split(",") if lang.strip()]
         return v
+
+    # Декоратор @field_validator связывает метод с полем TG_ADMIN_IDS.
+    # mode="before" означает, что функция запустится ДО стандартной проверки типов Pydantic.
+    # Это критически важно: из .env все значения приходят как обычные строки (str),
+    # и без mode="before" Pydantic сразу выдал бы ошибку, ожидая готовый список list[int].
+
+    @field_validator("TG_ADMIN_IDS", mode="before")
+    @classmethod
+    def parse_admin_ids(cls, v: str | list[int] | int | None) -> list[int]:
+        """Преобразует значение TG_ADMIN_IDS из .env или кода в единый формат list[int].
+
+        Зачем нужен этот метод:
+        В файле .env нельзя хранить типизированные массивы — там всё является текстом.
+        Благодаря этому парсеру мы можем задавать администраторов любым удобным способом:
+        1) пустая строка: TG_ADMIN_IDS=               -> []
+        2) один админ:    TG_ADMIN_IDS=123456789      -> [123456789]
+        3) через запятую: TG_ADMIN_IDS=123456789,987  -> [123456789, 987]
+        4) JSON-массив:   TG_ADMIN_IDS=[123456789]    -> [123456789]
+        """
+        # 1. Защита от пустого значения: если переменная не задана (None) или пустая (""),
+        # возвращаем пустой список — доступ к командам бота будет закрыт для всех.
+        if not v:
+            return []
+
+        # 2. Если в .env записано одно число (например, TG_ADMIN_IDS=123456789),
+        # библиотека python-dotenv или инициализация в тестах может передать его сразу как int.
+        # Оборачиваем одиночное число в список из одного элемента.
+        if isinstance(v, int):
+            return [v]
+
+        # 3. Если в тестах или коде напрямую передали готовый список (например, ["123", 456]),
+        # принудительно приводим каждый элемент к int для единообразия.
+        if isinstance(v, list):
+            return [int(item) for item in v]
+
+        # 4. Обработка строкового ввода из .env (убираем пробелы по краям).
+        raw = str(v).strip()
+
+        # 5. Если строка начинается с '[', значит пользователь записал её в формате JSON-массива
+        # (например, TG_ADMIN_IDS=[123456789, 987654321]). Разбираем через json.loads.
+        if raw.startswith("["):
+            parsed = json.loads(raw)
+            return [int(item) for item in parsed]
+
+        # 6. Основной сценарий для .env: разбор CSV-строки с разделителем-запятой
+        # (например, "123456789, 987654321").
+        # if item.strip() защищает от падения при лишней запятой в конце (например, "123456789,").
+        return [int(item.strip()) for item in raw.split(",") if item.strip()]
 
     @computed_field  # type: ignore[prop-decorator]
     @property
