@@ -1,7 +1,9 @@
-"""Вспомогательные чистые функции: очистка HTML, дедупликация и фильтры до вызова AI."""
+"""Вспомогательные утилиты: очистка текста, дедупликация и фильтры до вызова AI."""
 
 import hashlib
+import math
 import re
+from collections import Counter
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from bs4 import BeautifulSoup
@@ -19,7 +21,6 @@ def clean_html(raw_html: str) -> str:
     """Извлекает чистый текст из HTML-разметки RSS и нормализует пробелы."""
     if not raw_html:
         return ""
-    # BeautifulSoup корректно декодирует HTML-сущности (&nbsp;, &quot;) и удаляет теги.
     # Заменяем неразрывные пробелы (\xa0 от &nbsp;) и извлекаем текст без вставки лишних пробелов.
     soup = BeautifulSoup(raw_html, "html.parser")
     text = soup.get_text().replace("\xa0", " ")
@@ -109,3 +110,120 @@ def matches_language(
 
     allowed_set = {lang.strip().lower() for lang in allowed_languages if lang.strip()}
     return detected in allowed_set
+
+
+def _tokenize_for_similarity(text: str) -> list[str]:
+    """Разбивает текст на нормализованные токены для сравнения смысловой близости.
+
+    Что и зачем делаем:
+    1. Оставляем только буквы и цифры (убираем пунктуацию, эмодзи, спецсимволы),
+       чтобы слова с кавычками или точками ('Python,' и 'Python') совпадали.
+    2. Отбрасываем слова короче 3 символов ('в', 'на', 'и', 'to', 'in'), так как
+       они не несут смысловой нагрузки и создают ложное сходство между любыми текстами.
+    3. Применяем лёгкое усечение (до 6 символов) для русских слов, чтобы разные
+       падежи и формы глаголов ('обновил', 'обновила', 'обновление') склеивались в один корень.
+    """
+    raw_tokens = re.findall(r"[a-zа-яё0-9]+", text.lower())
+    normalized_tokens: list[str] = []
+
+    for token in raw_tokens:
+        if len(token) < 3:
+            continue
+        # Для кириллических слов длиннее 6 букв обрезаем окончание,
+        # сохраняя основу слова для устойчивости к падежам и спряжениям.
+        if len(token) > 6 and re.match(r"^[а-яё]+$", token):
+            normalized_tokens.append(token[:6])
+        else:
+            normalized_tokens.append(token)
+
+    return normalized_tokens
+
+
+def compute_tfidf_cosine_similarity(candidate_text: str, existing_texts: list[str]) -> float:
+    """Возвращает максимальное косинусное сходство (0.0..1.0) candidate_text с existing_texts.
+
+    Алгоритм TF-IDF (Term Frequency - Inverse Document Frequency):
+    - TF показывает, как часто слово встречается в конкретной новости.
+    - IDF штрафует слова, которые есть почти во всех новостях (например, 'компания', 'новый'),
+      и усиливает редкие ключевые слова (имена, бренды, номера версий, термины).
+    - Косинусное сходство измеряет угол между векторами двух новостей:
+      0.0 — тексты вообще не имеют общих значимых слов;
+      1.0 — тексты идентичны по составу и весу слов.
+    """
+    if not existing_texts:
+        return 0.0
+
+    candidate_tokens = _tokenize_for_similarity(candidate_text)
+    if not candidate_tokens:
+        return 0.0
+
+    # Токенизируем все существующие новости из окна дедупликации, отбрасывая пустые.
+    docs_tokens = [tokens for text in existing_texts if (tokens := _tokenize_for_similarity(text))]
+    if not docs_tokens:
+        return 0.0
+
+    # Объединяем все документы в единый корпус (новый текст + уже сохранённые),
+    # чтобы корректно посчитать документную частоту (DF) каждого термина.
+    all_docs = [candidate_tokens, *docs_tokens]
+    total_docs = len(all_docs)
+
+    # Считаем, в скольких документах корпуса встретился каждый уникальный токен.
+    doc_freq: Counter[str] = Counter()
+    for tokens in all_docs:
+        doc_freq.update(set(tokens))
+
+    # Предвычисляем сглаженный IDF для каждого слова: log((N + 1) / (df + 1)) + 1.
+    # Сглаживание (+1) защищает от деления на ноль и обнуления веса слова.
+    idf = {term: math.log((total_docs + 1) / (df + 1)) + 1.0 for term, df in doc_freq.items()}
+
+    def _build_tfidf_vector(tokens: list[str]) -> tuple[dict[str, float], float]:
+        """Строит разреженный TF-IDF вектор документа и сразу вычисляет его евклидову норму."""
+        term_counts = Counter(tokens)
+        doc_len = len(tokens)
+        vector: dict[str, float] = {}
+        norm_sq = 0.0
+
+        for term, count in term_counts.items():
+            # Нормализованная частота слова в документе (TF) * обратная частота в корпусе (IDF).
+            weight = (count / doc_len) * idf[term]
+            vector[term] = weight
+            norm_sq += weight * weight
+
+        return vector, math.sqrt(norm_sq)
+
+    cand_vec, cand_norm = _build_tfidf_vector(candidate_tokens)
+    if cand_norm == 0.0:
+        return 0.0
+
+    max_similarity = 0.0
+
+    # Сравниваем вектор новой статьи с каждым вектором уже сохранённых новостей.
+    for doc_tokens in docs_tokens:
+        doc_vec, doc_norm = _build_tfidf_vector(doc_tokens)
+        if doc_norm == 0.0:
+            continue
+
+        # Скалярное произведение разреженных векторов: суммируем произведения весов
+        # только по тем словам, которые присутствуют в обоих текстах.
+        dot_product = sum(
+            cand_weight * doc_vec[term] for term, cand_weight in cand_vec.items() if term in doc_vec
+        )
+        similarity = dot_product / (cand_norm * doc_norm)
+        if similarity > max_similarity:
+            max_similarity = similarity
+
+    return max_similarity
+
+
+def is_semantic_duplicate(
+    candidate_text: str,
+    existing_texts: list[str],
+    threshold: float,
+) -> bool:
+    """Проверяет, является ли новость смысловым дублем (пересказом) недавних публикаций."""
+    # Порог >= 1.0 или <= 0.0 трактуем как явное отключение семантической проверки.
+    if threshold <= 0.0 or threshold >= 1.0 or not existing_texts:
+        return False
+
+    similarity = compute_tfidf_cosine_similarity(candidate_text, existing_texts)
+    return similarity >= threshold

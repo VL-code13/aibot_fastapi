@@ -171,3 +171,48 @@ async def test_parse_site_sources_isolates_failing_source(
     saved = await sites.parse_site_sources(db_session)
     assert len(saved) == 1
     assert saved[0].source == "Working"
+
+
+async def test_semantic_deduplication_blocks_paraphrased_news(db_session: AsyncSession) -> None:
+    """Проверяет, что пересказ той же новости с другого сайта отсекается по TF-IDF."""
+    from datetime import UTC, datetime
+
+    from app.news_parser.service import create_news_if_new
+
+    now = datetime.now(UTC)
+
+    # 1. Первая новость с сайта Habr проходит все фильтры и сохраняется.
+    first = await create_news_if_new(
+        db_session,
+        source_name="Habr",
+        title="OpenAI представила новую быструю модель GPT-5 для разработчиков",
+        summary="Компания OpenAI анонсировала выпуск новой модели GPT-5 с поддержкой API.",
+        published_at=now,
+        url="https://habr.com/ru/news/1001/",
+        keywords=[],
+    )
+    assert first is not None
+
+    # 2. Пересказ той же новости с сайта VC.ru с другим URL и слегка изменённым заголовком.
+    duplicate = await create_news_if_new(
+        db_session,
+        source_name="VC.ru",
+        title="Компания OpenAI выпустила новую модель GPT-5 для разработчиков API",
+        summary="Разработчики получили доступ к новой быстрой модели GPT-5 от OpenAI.",
+        published_at=now,
+        url="https://vc.ru/ai/9999-openai-gpt5",
+        keywords=[],
+    )
+    assert duplicate is None
+
+    # 3. Новость на совершенно другую тему спокойно проходит.
+    different = await create_news_if_new(
+        db_session,
+        source_name="VC.ru",
+        title="Вышел релиз фреймворка FastAPI с улучшенной валидацией схем Pydantic",
+        summary="Обновление ускоряет сериализацию JSON в асинхронных веб-приложениях.",
+        published_at=now,
+        url="https://vc.ru/dev/8888-fastapi-release",
+        keywords=[],
+    )
+    assert different is not None

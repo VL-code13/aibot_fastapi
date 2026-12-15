@@ -61,9 +61,15 @@ class Settings(BaseSettings):
     DEDUP_TTL_DAYS: int = Field(default=7, ge=1, le=365)
     ALLOWED_LANGUAGES: Annotated[list[str], NoDecode] = ["ru", "en"]
     COLLECT_INTERVAL_MINUTES: int = Field(default=30, ge=1, le=1440)
+
     # Секретный ключ для защиты модифицирующих эндпоинтов (POST / PATCH / DELETE).
     # Если оставить пустым (""), проверка ключа отключается для удобства локальной разработки.
     API_SECRET_KEY: str = ""
+
+    # Окно времени (в часах), за которое проверяются похожие новости (семантический антидубль).
+    SEMANTIC_DEDUP_HOURS: int = 48
+    # Порог косинусного сходства TF-IDF (от 0.0 до 1.0): всё, что выше — считается пересказом.
+    SEMANTIC_SIMILARITY_THRESHOLD: float = 0.55
 
     @field_validator("ALLOWED_LANGUAGES", mode="before")
     @classmethod
