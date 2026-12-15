@@ -220,3 +220,89 @@ async def test_cleanup_old_records_and_ttl_freshness_filter(
         keywords=[],
     )
     assert stale_item is None
+
+
+async def test_publish_post_rate_limit_preserves_generated_status(
+    db_session: AsyncSession,
+    monkeypatch,
+) -> None:
+    """При HTTP 429 пост не переводится в FAILED, а поднимается TelegramRateLimitError."""
+    import httpx
+    import pytest
+
+    from app.telegram.publisher import TelegramRateLimitError
+
+    news = NewsItem(
+        content_hash="e" * 64,
+        title="Тест лимитов Telegram",
+        url="https://example.com/rate-limit",
+        summary="Проверка обработки HTTP 429",
+        source="Habr",
+        published_at=datetime.now(UTC),
+    )
+    db_session.add(news)
+    await db_session.commit()
+
+    post = Post(
+        news_id=news.id,
+        generated_text="Пост для проверки HTTP 429 Retry-After",
+        status=PostStatus.GENERATED,
+    )
+    db_session.add(post)
+    await db_session.commit()
+
+    monkeypatch.setattr(settings, "TELEGRAM_DRY_RUN", False)
+    monkeypatch.setattr(settings, "TG_BOT_TOKEN", "123456:TEST_TOKEN")
+
+    class _RateLimitedAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self) -> "_RateLimitedAsyncClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def post(self, url: str, **kwargs) -> httpx.Response:
+            return httpx.Response(
+                status_code=429,
+                json={"ok": False, "parameters": {"retry_after": 12}},
+                request=httpx.Request("POST", url),
+            )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _RateLimitedAsyncClient)
+
+    with pytest.raises(TelegramRateLimitError) as exc_info:
+        await publish_post_to_telegram(db=db_session, post=post, target_channel="@test_channel")
+
+    assert exc_info.value.retry_after == 12
+    await db_session.refresh(post)
+    # Статус должен остаться GENERATED, чтобы отложенный ретрай Celery смог его доотправить
+    assert post.status == PostStatus.GENERATED
+
+
+def test_publish_post_task_retries_on_rate_limit(monkeypatch) -> None:
+    """Проверяет, что Celery-задача откладывает публикацию на retry_after + 1 секунд."""
+    import pytest
+    from celery.exceptions import Retry
+
+    from app.telegram.publisher import TelegramRateLimitError
+
+    async def _fake_publish_rate_limited(post_id: int | None) -> dict[str, int | str | None]:
+        raise TelegramRateLimitError(retry_after=9)
+
+    monkeypatch.setattr("app.tasks._run_publish_post", _fake_publish_rate_limited)
+
+    retry_calls: list[int] = []
+
+    def _fake_retry(*, exc: Exception, countdown: int) -> None:
+        retry_calls.append(countdown)
+        raise Retry(exc=exc, when=countdown)
+
+    monkeypatch.setattr(publish_post_task, "retry", _fake_retry)
+
+    with pytest.raises(Retry):
+        publish_post_task(55)
+
+    assert retry_calls == [10]

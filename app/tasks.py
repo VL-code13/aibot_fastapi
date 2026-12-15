@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from celery import chain
+from celery import Task, chain
 from celery.signals import worker_process_shutdown
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -18,7 +18,7 @@ from app.config import settings
 from app.models import NewsItem, Post, PostStatus
 from app.news_parser.sites import parse_site_sources
 from app.news_parser.telegram import parse_telegram_sources
-from app.telegram.publisher import publish_post_to_telegram
+from app.telegram.publisher import TelegramRateLimitError, publish_post_to_telegram
 from celery_worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -172,10 +172,27 @@ def generate_post_task(news_id: str) -> int | None:
     return _run_async(_run_generate_post(news_id))
 
 
-@celery_app.task(name="app.tasks.publish_post_task")
-def publish_post_task(post_id: int | None) -> dict[str, int | str | None]:
-    """Звено 2 цепочки: публикует пост или пропускает шаг, если генерация не удалась."""
-    return _run_async(_run_publish_post(post_id))
+# Профилактика флуда (Token Bucket в Celery): не более 15 публикаций в минуту,
+# что безопасно укладывается в лимит Telegram (~20 сообщений/мин на один канал).
+# bind=True передаёт экземпляр задачи (self), чтобы при получении HTTP 429 (Retry-After)
+# отложить повторную отправку через self.retry(countdown=...), не теряя пост.
+@celery_app.task(
+    name="app.tasks.publish_post_task",
+    bind=True,
+    rate_limit="15/m",
+    max_retries=3,
+)
+def publish_post_task(self: Task, post_id: int | None) -> dict[str, int | str | None]:
+    """Звено 2 цепочки: публикует пост с защитой от флуд-лимитов Telegram API."""
+    try:
+        return _run_async(_run_publish_post(post_id))
+    except TelegramRateLimitError as exc:
+        logger.warning(
+            "Достигнут rate limit Telegram для post_id=%s. Повтор через %d сек.",
+            post_id,
+            exc.retry_after + 1,
+        )
+        raise self.retry(exc=exc, countdown=exc.retry_after + 1) from exc
 
 
 @celery_app.task(name="app.tasks.cleanup_old_records_task")

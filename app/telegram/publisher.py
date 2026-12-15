@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon import TelegramClient
-from telethon.errors import RPCError
+from telethon.errors import FloodWaitError, RPCError
 
 from app.config import settings
 from app.models import Post, PostStatus
@@ -14,6 +14,33 @@ from app.telegram.bot import create_telegram_client
 from app.utils import truncate_telegram_message
 
 logger = logging.getLogger(__name__)
+
+
+class TelegramRateLimitError(Exception):
+    """Исключение при превышении лимита частоты отправки в Telegram (HTTP 429 / FloodWait).
+
+    Выделено в отдельный класс, чтобы задача Celery могла отличить временную задержку
+    от критической ошибки (неверный токен, нет прав) и отложить повторную отправку
+    ровно на время retry_after, не переводя пост в статус FAILED.
+    """
+
+    def __init__(self, retry_after: int, message: str = "") -> None:
+        self.retry_after = max(1, int(retry_after))
+        super().__init__(message or f"Telegram rate limit: retry after {self.retry_after}s")
+
+
+def _extract_bot_api_retry_after(response: httpx.Response) -> int:
+    """Извлекает время ожидания (в секундах) из ответа Telegram Bot API при HTTP 429."""
+    try:
+        payload = response.json()
+        retry_after = payload.get("parameters", {}).get("retry_after")
+        if retry_after is not None:
+            return int(retry_after)
+    except (ValueError, TypeError):
+        pass
+    # Запасной вариант: пробуем стандартный HTTP-заголовок Retry-After или ставим 30 сек.
+    header_val = response.headers.get("Retry-After", "")
+    return int(header_val) if header_val.isdigit() else 30
 
 
 async def _send_via_bot_api(token: str, channel: str, text: str) -> None:
@@ -28,6 +55,12 @@ async def _send_via_bot_api(token: str, channel: str, text: str) -> None:
                 "disable_web_page_preview": True,
             },
         )
+        # Если Telegram просит притормозить (HTTP 429), поднимаем TelegramRateLimitError
+        # до вызова raise_for_status(), чтобы сохранить точное значение retry_after.
+        if response.status_code == 429:
+            retry_after = _extract_bot_api_retry_after(response)
+            raise TelegramRateLimitError(retry_after=retry_after)
+
         response.raise_for_status()
 
 
@@ -44,6 +77,9 @@ async def _send_via_telethon(
         if owns_client:
             await tg_client.connect()
         await tg_client.send_message(channel, text)
+    except FloodWaitError as exc:
+        # Telethon хранит требуемую паузу в атрибуте exc.seconds.
+        raise TelegramRateLimitError(retry_after=exc.seconds) from exc
     finally:
         if owns_client and tg_client.is_connected():
             await tg_client.disconnect()
@@ -82,6 +118,10 @@ async def publish_post_to_telegram(
         post.status = PostStatus.PUBLISHED
         post.published_at = datetime.now(UTC)
         post.error_message = None
+    except TelegramRateLimitError:
+        # Не помечаем пост как FAILED — пробрасываем исключение наверх,
+        # чтобы задача Celery отложила повторную публикацию через retry(countdown=...).
+        raise
     except (RPCError, httpx.HTTPError, OSError, ValueError) as exc:
         logger.error("Ошибка публикации post_id=%s в Telegram: %s", post.id, exc)
         post.status = PostStatus.FAILED
