@@ -36,7 +36,7 @@ async def test_sources_crud_flow(client: AsyncClient) -> None:
             "url": "https://habr.com/ru/rss/hubs/python/articles/",
         },
     )
-    assert dup_resp.status_code == 400
+    assert dup_resp.status_code == 409
 
     # Проверка списка источников
     list_resp = await client.get("/api/sources/")

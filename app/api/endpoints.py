@@ -22,10 +22,13 @@ from app.api.schemas import (
     SourceCreate,
     SourceOut,
     SourceUpdate,
+    TopicProfileCreate,
+    TopicProfileOut,
+    TopicProfileUpdate,
 )
 from app.config import settings
 from app.database import get_db
-from app.models import Keyword, NewsItem, Post, PostStatus, Source
+from app.models import Keyword, NewsItem, Post, PostStatus, Source, TopicProfile
 from app.tasks import collect_sites_task, collect_telegram_task
 
 # Единый роутер с префиксом /api группирует все маршруты
@@ -60,16 +63,178 @@ def get_ai_client() -> OpenAIGeneratorClient:
     return OpenAIGeneratorClient()
 
 
+async def _resolve_keywords_by_ids(db: AsyncSession, keyword_ids: list[int]) -> list[Keyword]:
+    """Загружает объекты Keyword по списку ID и проверяет, что все переданные ID существуют."""
+    if not keyword_ids:
+        return []
+    unique_ids = list(dict.fromkeys(keyword_ids))
+    result = await db.execute(select(Keyword).where(Keyword.id.in_(unique_ids)))
+    found = list(result.scalars().all())
+    if len(found) != len(unique_ids):
+        found_ids = {kw.id for kw in found}
+        missing = [kw_id for kw_id in unique_ids if kw_id not in found_ids]
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Ключевые слова с ID {missing} не найдены",
+        )
+    return found
+
+
+async def _ensure_profile_exists(db: AsyncSession, profile_id: int | None) -> None:
+    """Проверяет существование тематического пресета перед привязкой источника."""
+    if profile_id is None:
+        return
+    profile = await db.get(TopicProfile, profile_id)
+    if not profile:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Тематический профиль id={profile_id} не найден",
+        )
+
+
+async def _ensure_unique_source_in_profile(
+    db: AsyncSession,
+    *,
+    profile_id: int | None,
+    url: str,
+    exclude_source_id: int | None = None,
+) -> None:
+    """Проверяет отсутствие дубликата URL внутри одного профиля (включая profile_id=None).
+
+    В стандарте SQL выражение (NULL, url) не конфликтует по UNIQUE CONSTRAINT,
+    поэтому явная проверка защищает общий список источников от дублирования.
+    """
+    stmt = select(Source.id).where(Source.url == url)
+    if profile_id is None:
+        stmt = stmt.where(Source.profile_id.is_(None))
+    else:
+        stmt = stmt.where(Source.profile_id == profile_id)
+    if exclude_source_id is not None:
+        stmt = stmt.where(Source.id != exclude_source_id)
+
+    exists = await db.execute(stmt)
+    if exists.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Источник с таким URL уже добавлен в выбранный профиль",
+        )
+
+
+# --- Управление тематическими пресетами (/api/presets/) ---
+@router.get(
+    "/presets/",
+    response_model=list[TopicProfileOut],
+    summary="Получить список тематических пресетов",
+    tags=["Topic Presets"],
+)
+async def list_presets(db: AsyncSession = Depends(get_db)) -> list[TopicProfile]:
+    """Возвращает все настроенные тематические профили вместе со списками ключевых слов."""
+    result = await db.execute(select(TopicProfile).order_by(TopicProfile.id))
+    return list(result.scalars().all())
+
+
+@router.post(
+    "/presets/",
+    response_model=TopicProfileOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Создать тематический пресет",
+    tags=["Topic Presets"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def create_preset(
+    payload: TopicProfileCreate,
+    db: AsyncSession = Depends(get_db),
+) -> TopicProfile:
+    """Создаёт именованный профиль тематики со связкой ключевых слов и стоп-слов."""
+    keywords = await _resolve_keywords_by_ids(db, payload.keyword_ids)
+    profile = TopicProfile(
+        name=payload.name.strip(),
+        exclude_keywords=payload.exclude_keywords,
+        hashtag=payload.hashtag.strip() if payload.hashtag else None,
+        custom_prompt=payload.custom_prompt,
+        target_channel=payload.target_channel.strip() if payload.target_channel else None,
+        enabled=payload.enabled,
+        keywords=keywords,
+    )
+    db.add(profile)
+    await db.commit()
+    await db.refresh(profile)
+    return profile
+
+
+@router.patch(
+    "/presets/{profile_id}",
+    response_model=TopicProfileOut,
+    summary="Обновить параметры тематического пресета",
+    tags=["Topic Presets"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def update_preset(
+    profile_id: int,
+    payload: TopicProfileUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> TopicProfile:
+    """Частично обновляет настройки пресета и при передаче keyword_ids заменяет набор слов."""
+    profile = await db.get(TopicProfile, profile_id)
+    if not profile:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Тематический профиль не найден",
+        )
+
+    update_data = payload.model_dump(exclude_unset=True)
+    if "keyword_ids" in update_data:
+        keyword_ids = update_data.pop("keyword_ids") or []
+        profile.keywords = await _resolve_keywords_by_ids(db, keyword_ids)
+
+    for field, value in update_data.items():
+        if isinstance(value, str) and field in ("name", "hashtag", "target_channel"):
+            value = value.strip() or None
+        setattr(profile, field, value)
+
+    await db.commit()
+    await db.refresh(profile)
+    return profile
+
+
+@router.delete(
+    "/presets/{profile_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Удалить тематический пресет",
+    tags=["Topic Presets"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def delete_preset(profile_id: int, db: AsyncSession = Depends(get_db)) -> None:
+    """Удаляет тематический профиль; привязанные источники сохраняются с profile_id=None."""
+    profile = await db.get(TopicProfile, profile_id)
+    if not profile:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Тематический профиль не найден",
+        )
+
+    await db.delete(profile)
+    await db.commit()
+
+
 # --- Управление источниками (/api/sources/) ---
 @router.get(
     "/sources/",
     response_model=list[SourceOut],
-    summary="Получить список всех источников",
+    summary="Получить список источников новостей",
     tags=["Sources"],
 )
-async def list_sources(db: AsyncSession = Depends(get_db)) -> list[Source]:
-    """Возвращает полный список настроенных сайтов и Telegram-каналов."""
-    result = await db.execute(select(Source).order_by(Source.id))
+async def list_sources(
+    profile_id: int | None = Query(
+        default=None, description="Фильтр источников по ID тематического профиля"
+    ),
+    db: AsyncSession = Depends(get_db),
+) -> list[Source]:
+    """Возвращает список настроенных сайтов и Telegram-каналов (всех или для заданного профиля)."""
+    stmt = select(Source).order_by(Source.id)
+    if profile_id is not None:
+        stmt = stmt.where(Source.profile_id == profile_id)
+    result = await db.execute(stmt)
     return list(result.scalars().all())
 
 
@@ -82,7 +247,9 @@ async def list_sources(db: AsyncSession = Depends(get_db)) -> list[Source]:
     dependencies=[Depends(verify_api_key)],
 )
 async def create_source(payload: SourceCreate, db: AsyncSession = Depends(get_db)) -> Source:
-    """Создаёт источник новостей; дубликаты URL перехватываются глобальным handler в main.py."""
+    """Создаёт источник новостей с проверкой уникальности пары (profile_id, url)."""
+    await _ensure_profile_exists(db, payload.profile_id)
+    await _ensure_unique_source_in_profile(db, profile_id=payload.profile_id, url=payload.url)
     source = Source(**payload.model_dump())
     db.add(source)
     await db.commit()
@@ -107,8 +274,22 @@ async def update_source(
     if not source:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Источник не найден")
 
+    update_data = payload.model_dump(exclude_unset=True)
+    new_profile_id = update_data.get("profile_id", source.profile_id)
+    new_url = update_data.get("url", source.url)
+
+    if "profile_id" in update_data:
+        await _ensure_profile_exists(db, new_profile_id)
+    if "profile_id" in update_data or "url" in update_data:
+        await _ensure_unique_source_in_profile(
+            db,
+            profile_id=new_profile_id,
+            url=new_url,
+            exclude_source_id=source.id,
+        )
+
     # exclude_unset=True защищает непереданные поля от перезаписи значениями None.
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    for field, value in update_data.items():
         setattr(source, field, value)
 
     await db.commit()
@@ -197,17 +378,18 @@ async def delete_keyword(keyword_id: int, db: AsyncSession = Depends(get_db)) ->
     tags=["News & Posts"],
 )
 async def list_news(
-    # Пагинация (limit + offset):
-    # limit — сколько записей вернуть за один запрос (не больше 200, чтобы не перегружать сеть),
-    # offset — сколько первых записей пропустить (для перехода на 2-ю, 3-ю страницу и т. д.).
+    profile_id: int | None = Query(
+        default=None, description="Фильтр новостей по ID тематического профиля"
+    ),
     limit: int = Query(default=50, ge=1, le=200, description="Максимальное количество записей"),
     offset: int = Query(default=0, ge=0, description="Сколько первых записей пропустить"),
     db: AsyncSession = Depends(get_db),
 ) -> list[NewsItem]:
     """Возвращает последние собранные новости с поддержкой постраничной навигации."""
-    result = await db.execute(
-        select(NewsItem).order_by(NewsItem.published_at.desc()).offset(offset).limit(limit)
-    )
+    stmt = select(NewsItem).order_by(NewsItem.published_at.desc()).offset(offset).limit(limit)
+    if profile_id is not None:
+        stmt = stmt.where(NewsItem.profile_id == profile_id)
+    result = await db.execute(stmt)
     return list(result.scalars().all())
 
 

@@ -22,8 +22,16 @@ def test_settings_defaults_and_types():
 
 
 async def test_create_source_and_unique_url(db_session: AsyncSession):
-    """Проверка создания источника и блокировки дублей по полю url."""
+    """Проверка создания источника и блокировки дублей пары (profile_id, url)."""
+    from app.models import TopicProfile
+
+    profile = TopicProfile(name="Python")
+    db_session.add(profile)
+    await db_session.commit()
+    await db_session.refresh(profile)
+
     source = Source(
+        profile_id=profile.id,
         type=SourceType.SITE,
         name="Habr Python",
         url="https://habr.com/ru/rss/hubs/python/articles/",
@@ -36,8 +44,9 @@ async def test_create_source_and_unique_url(db_session: AsyncSession):
     assert source.enabled is True
     assert source.type == SourceType.SITE
 
-    # Попытка добавить второй источник с тем же URL должна вызвать IntegrityError
+    # Попытка добавить второй источник с тем же URL в тот же профиль вызовет IntegrityError
     duplicate = Source(
+        profile_id=profile.id,
         type=SourceType.SITE,
         name="Habr Duplicate",
         url="https://habr.com/ru/rss/hubs/python/articles/",

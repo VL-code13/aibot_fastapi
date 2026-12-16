@@ -9,9 +9,10 @@ import feedparser
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
-from app.models import Keyword, NewsItem, Source, SourceType
-from app.news_parser.service import create_news_if_new
+from app.models import Keyword, NewsItem, Source, SourceType, TopicProfile
+from app.news_parser.service import create_news_if_new, resolve_source_filter_rules
 from app.utils import clean_html
 
 logger = logging.getLogger(__name__)
@@ -123,20 +124,29 @@ async def fetch_rss_feed(
 
 async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
     """Собирает, фильтрует и сохраняет новые статьи со всех активных RSS-источников."""
-    # Загружаем только активные сайты и справочник ключевых слов одним запросом каждый.
+    # Загружаем активные сайты вместе с привязанными тематическими профилями и их словами.
     sources_res = await db.execute(
-        select(Source).where(Source.type == SourceType.SITE, Source.enabled.is_(True))
+        select(Source)
+        .options(selectinload(Source.profile).selectinload(TopicProfile.keywords))
+        .where(Source.type == SourceType.SITE, Source.enabled.is_(True))
     )
     sources = list(sources_res.scalars().all())
     if not sources:
         return []
 
+    # Общий словарь слов используется для источников без профиля (profile_id=None).
     kw_res = await db.execute(select(Keyword.word))
-    keywords = list(kw_res.scalars().all())
+    fallback_keywords = list(kw_res.scalars().all())
 
     saved_items: list[NewsItem] = []
 
     for source in sources:
+        rules = resolve_source_filter_rules(source, fallback_keywords)
+        if rules is None:
+            # Привязанный тематический профиль поставлен на паузу — пропускаем источник.
+            continue
+        keywords, exclude_keywords, profile_id = rules
+
         try:
             feed = await fetch_rss_feed(source.url)
         except Exception:
@@ -158,7 +168,7 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
             summary = clean_html(raw_summary)
             entry_lang = entry.get("language") or feed_lang
 
-            # Единый сервисный хелпер проверяет язык, ключевые слова и уникальность в БД.
+            # Единый сервисный хелпер проверяет язык, стоп-слова, ключи профиля и уникальность.
             news_item = await create_news_if_new(
                 db,
                 source_name=source.name,
@@ -167,6 +177,8 @@ async def parse_site_sources(db: AsyncSession) -> list[NewsItem]:
                 published_at=_parse_published_date(entry),
                 url=link,
                 keywords=keywords,
+                exclude_keywords=exclude_keywords,
+                profile_id=profile_id,
                 hint_lang=entry_lang,
             )
             if news_item is not None:

@@ -18,6 +18,18 @@ from app.utils import (
 logger = logging.getLogger(__name__)
 
 
+def _has_excluded_keyword(text: str, exclude_keywords: list[str] | None) -> bool:
+    """Проверяет наличие стоп-слов в тексте новости (регистронезависимо).
+
+    Если в пресете заданы стоп-слова (например, ['вакансия', 'вебинар']),
+    совпадение хотя бы с одним из них отсеивает рекламный или нерелевантный шум.
+    """
+    if not exclude_keywords:
+        return False
+    lowered_text = text.lower()
+    return any(stop.strip().lower() in lowered_text for stop in exclude_keywords if stop.strip())
+
+
 async def _load_recent_news_texts(db: AsyncSession, hours: int) -> list[str]:
     """Загружает тексты новостей за последние `hours` часов из БД и текущей сессии.
 
@@ -57,9 +69,11 @@ async def create_news_if_new(
     url: str | None = None,
     raw_text: str | None = None,
     keywords: list[str],
+    exclude_keywords: list[str] | None = None,
+    profile_id: int | None = None,
     hint_lang: str | None = None,
 ) -> NewsItem | None:
-    """Проверяет свежесть, фильтры, уникальность и добавляет новость в сессию БД (без commit)."""
+    """Проверяет свежесть, фильтры пресета, уникальность и добавляет новость в сессию БД."""
     # 1. Фильтр свежести: отсекаем старые статьи за пределами окна хранения DEDUP_TTL_DAYS.
     cutoff = datetime.now(UTC) - timedelta(days=settings.DEDUP_TTL_DAYS)
     normalized_pub = (
@@ -74,20 +88,24 @@ async def create_news_if_new(
     if not matches_language(text_to_check, settings.ALLOWED_LANGUAGES, hint_lang=hint_lang):
         return None
 
-    # 3. Тематический фильтр: проверяем вхождение ключевых слов из таблицы keywords.
+    # 3. Фильтр стоп-слов пресета (Negative Keywords): отсекаем шум до проверки ключевых слов.
+    if _has_excluded_keyword(text_to_check, exclude_keywords):
+        return None
+
+    # 4. Тематический фильтр: проверяем вхождение ключевых слов пресета или общего словаря.
     if not matches_keywords(text_to_check, keywords):
         return None
 
-    # 4. Точная дедупликация по SHA-256 отпечатку канонического URL (или источник+заголовок).
+    # 5. Точная дедупликация по SHA-256 отпечатку канонического URL (или источник+заголовок).
     # Быстрый индексный запрос — отсекает повторный парсинг одной и той же ссылки.
     content_hash = compute_content_hash(source=source_name, title=title, url=url)
     exists = await db.execute(select(NewsItem.id).where(NewsItem.content_hash == content_hash))
     if exists.scalar_one_or_none() is not None:
         return None
 
-    # 5. Семантическая дедупликация (TF-IDF + косинусное сходство):
+    # 6. Семантическая дедупликация (TF-IDF + косинусное сходство):
     # отсекает пересказы одной и той же новости разными СМИ за последние N часов
-    # до записи в PostgreSQL и до траты платных токенов OpenAI.
+    # до записи в PostgreSQL и до траты платных токенов AI.
     if settings.SEMANTIC_DEDUP_HOURS > 0 and settings.SEMANTIC_SIMILARITY_THRESHOLD < 1.0:
         recent_texts = await _load_recent_news_texts(db, hours=settings.SEMANTIC_DEDUP_HOURS)
         if is_semantic_duplicate(
@@ -102,8 +120,9 @@ async def create_news_if_new(
             )
             return None
 
-    # 6. Все проверки пройдены — регистрируем новость в текущей транзакции.
+    # 7. Все проверки пройдены — регистрируем новость с привязкой к тематическому профилю.
     news_item = NewsItem(
+        profile_id=profile_id,
         content_hash=content_hash,
         title=title,
         url=url,
@@ -114,3 +133,22 @@ async def create_news_if_new(
     )
     db.add(news_item)
     return news_item
+
+
+def resolve_source_filter_rules(
+    source: object,
+    fallback_keywords: list[str],
+) -> tuple[list[str], list[str], int | None] | None:
+    """Определяет правила фильтрации для конкретного источника новостей.
+
+    Возвращает кортеж (keywords, exclude_keywords, profile_id) или None,
+    если привязанный тематический профиль существует, но поставлен на паузу (enabled=False).
+    """
+    profile = getattr(source, "profile", None)
+    if profile is not None:
+        if not profile.enabled:
+            return None
+        profile_words = [kw.word for kw in profile.keywords]
+        return profile_words, list(profile.exclude_keywords or []), profile.id
+
+    return fallback_keywords, [], None

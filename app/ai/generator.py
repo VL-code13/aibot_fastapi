@@ -4,7 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.ai.openai_client import AIGenerationError, OpenAIGeneratorClient
-from app.models import NewsItem, Post, PostStatus
+from app.models import NewsItem, Post, PostStatus, TopicProfile
 
 
 def build_news_prompt_input(news: NewsItem) -> str:
@@ -20,6 +20,18 @@ def build_news_prompt_input(news: NewsItem) -> str:
     if news.url:
         parts.append(f"Ссылка на источник: {news.url.strip()}")
     return "\n\n".join(parts)
+
+
+def _apply_profile_hashtag(text: str, hashtag: str | None) -> str:
+    """Добавляет хэштег рубрики тематического профиля в конец поста, если его там ещё нет."""
+    if not hashtag or not hashtag.strip():
+        return text
+    normalized_tag = hashtag.strip()
+    if not normalized_tag.startswith("#"):
+        normalized_tag = f"#{normalized_tag}"
+    if normalized_tag.lower() in text.lower():
+        return text
+    return f"{text.rstrip()}\n\n{normalized_tag}"
 
 
 async def get_news_for_generation(db: AsyncSession, news_id: str | None = None) -> NewsItem | None:
@@ -47,14 +59,11 @@ async def generate_post_for_news(
     # 1. Защита от гонки (Concurrency Guard):
     # Блокируем строку конкретной новости в базе данных на время текущей транзакции
     # (в PostgreSQL это выполняется через SQL-команду SELECT ... FOR UPDATE).
-    # Если второй процесс (например, параллельный воркер или ручной запрос /api/generate/)
-    # одновременно запустит генерацию для этой же новости, он подождёт окончания первого.
     await db.execute(select(NewsItem.id).where(NewsItem.id == news.id).with_for_update())
 
-    # 2. Проверка идемпотентности (экономия токенов OpenAI):
+    # 2. Проверка идемпотентности (экономия токенов AI):
     # Проверяем, не появился ли уже готовый (GENERATED) или опубликованный (PUBLISHED) пост
     # для этой новости. Если да — сразу возвращаем его без повторного обращения к нейросети.
-    # (Посты со статусом FAILED не мешают повторить генерацию заново.)
     existing_res = await db.execute(
         select(Post)
         .where(
@@ -68,12 +77,26 @@ async def generate_post_for_news(
     if existing_post is not None:
         return existing_post
 
-    # 3. Если готового поста ещё нет — собираем текст новости и вызываем OpenAI API.
+    # 3. Загружаем настройки тематического профиля (если новость привязана к пресету).
+    profile: TopicProfile | None = None
+    if news.profile_id is not None:
+        profile = await db.get(TopicProfile, news.profile_id)
+
+    custom_prompt = profile.custom_prompt if profile else None
+    profile_hashtag = profile.hashtag if profile else None
+
+    # 4. Собираем текст новости и вызываем AI-клиент.
     client = ai_client or OpenAIGeneratorClient()
     prompt_input = build_news_prompt_input(news)
 
     try:
-        generated_text = await client.generate_telegram_post(prompt_input)
+        if custom_prompt:
+            raw_generated = await client.generate_telegram_post(
+                prompt_input, system_prompt=custom_prompt
+            )
+        else:
+            raw_generated = await client.generate_telegram_post(prompt_input)
+        generated_text = _apply_profile_hashtag(raw_generated, profile_hashtag)
         post = Post(
             news_id=news.id,
             generated_text=generated_text,

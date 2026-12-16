@@ -9,7 +9,7 @@ from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
 
 from app.config import settings
-from app.models import Post, PostStatus
+from app.models import NewsItem, Post, PostStatus, TopicProfile
 from app.telegram.bot import create_telegram_client
 from app.utils import truncate_telegram_message
 
@@ -85,6 +85,24 @@ async def _send_via_telethon(
             await tg_client.disconnect()
 
 
+async def _resolve_target_channel(
+    db: AsyncSession,
+    post: Post,
+    explicit_channel: str | None,
+) -> str:
+    """Определяет целевой канал: явный параметр -> канал пресета -> глобальный из .env."""
+    if explicit_channel:
+        return explicit_channel
+
+    news = await db.get(NewsItem, post.news_id)
+    if news and news.profile_id is not None:
+        profile = await db.get(TopicProfile, news.profile_id)
+        if profile and profile.target_channel:
+            return profile.target_channel
+
+    return settings.TG_TARGET_CHANNEL
+
+
 async def publish_post_to_telegram(
     db: AsyncSession,
     post: Post,
@@ -103,7 +121,7 @@ async def publish_post_to_telegram(
         await db.refresh(post)
         return post
 
-    channel = target_channel or settings.TG_TARGET_CHANNEL
+    channel = await _resolve_target_channel(db, post, target_channel)
     # Гарантируем соблюдение лимита Telegram (4096 символов) перед отправкой любым транспортом.
     safe_text = truncate_telegram_message(post.generated_text)
 

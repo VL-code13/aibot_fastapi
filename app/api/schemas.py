@@ -61,9 +61,116 @@ def validate_safe_source_url(raw_url: str, source_type: SourceType | None = None
     return cleaned
 
 
-class SourceCreate(BaseModel):
-    """Схема создания нового источника новостей с защитой от SSRF."""
+class KeywordCreate(BaseModel):
+    """Схема добавления нового ключевого слова для фильтрации."""
 
+    word: str = Field(..., min_length=1, max_length=100, description="Ключевое слово или фраза")
+
+
+class KeywordOut(BaseModel):
+    """Схема отображения ключевого слова."""
+
+    id: int
+    word: str
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+def _normalize_stop_words(words: list[str] | None) -> list[str] | None:
+    """Приводит список стоп-слов к нижнему регистру и убирает пустые строки и дубликаты."""
+    if words is None:
+        return None
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in words:
+        normalized = item.strip().lower()
+        if normalized and normalized not in seen:
+            seen.add(normalized)
+            cleaned.append(normalized)
+    return cleaned
+
+
+class TopicProfileCreate(BaseModel):
+    """Схема создания тематического пресета (профиля) с набором слов и правил публикации."""
+
+    name: str = Field(
+        ...,
+        min_length=1,
+        max_length=120,
+        description="Уникальное название тематического профиля (например, 'ИТ и AI')",
+    )
+    keyword_ids: list[int] = Field(
+        default_factory=list,
+        description="Список ID ключевых слов из справочника /api/keywords/",
+    )
+    exclude_keywords: list[str] = Field(
+        default_factory=list,
+        description="Список стоп-слов (например, ['вакансия', 'вебинар']), отсекающих шум",
+    )
+    hashtag: str | None = Field(
+        default=None,
+        max_length=100,
+        description="Хэштег рубрики для постов этого профиля (например, '#AI')",
+    )
+    custom_prompt: str | None = Field(
+        default=None,
+        description="Индивидуальный системный промпт для стиля генерации постов профиля",
+    )
+    target_channel: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Опциональный канал/супергруппа для маршрутизации постов этого профиля",
+    )
+    enabled: bool = Field(default=True, description="Флаг активности тематического профиля")
+
+    @field_validator("exclude_keywords")
+    @classmethod
+    def clean_exclude_keywords(cls, value: list[str]) -> list[str]:
+        """Очищает и нормализует список стоп-слов перед сохранением."""
+        return _normalize_stop_words(value) or []
+
+
+class TopicProfileUpdate(BaseModel):
+    """Схема частичного обновления (PATCH) тематического пресета."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    keyword_ids: list[int] | None = None
+    exclude_keywords: list[str] | None = None
+    hashtag: str | None = Field(default=None, max_length=100)
+    custom_prompt: str | None = None
+    target_channel: str | None = Field(default=None, max_length=255)
+    enabled: bool | None = None
+
+    @field_validator("exclude_keywords")
+    @classmethod
+    def clean_exclude_keywords(cls, value: list[str] | None) -> list[str] | None:
+        """Нормализует стоп-слова при частичном обновлении пресета."""
+        return _normalize_stop_words(value)
+
+
+class TopicProfileOut(BaseModel):
+    """Схема отображения тематического пресета вместе с привязанными ключевыми словами."""
+
+    id: int
+    name: str
+    keywords: list[KeywordOut]
+    exclude_keywords: list[str]
+    hashtag: str | None
+    custom_prompt: str | None
+    target_channel: str | None
+    enabled: bool
+    created_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class SourceCreate(BaseModel):
+    """Схема создания нового источника новостей с защитой от SSRF и привязкой к пресету."""
+
+    profile_id: int | None = Field(
+        default=None,
+        description="ID тематического профиля (если None — используется общий список слов)",
+    )
     type: SourceType = Field(
         ..., description="Тип источника: site (сайт/RSS) или tg (Telegram-канал)"
     )
@@ -85,6 +192,7 @@ class SourceCreate(BaseModel):
 class SourceUpdate(BaseModel):
     """Схема частичного обновления существующего источника новостей."""
 
+    profile_id: int | None = None
     name: str | None = Field(default=None, min_length=1, max_length=255)
     url: str | None = Field(default=None, min_length=1, max_length=512)
     enabled: bool | None = None
@@ -105,25 +213,13 @@ class SourceOut(BaseModel):
     """Схема отображения информации об источнике новостей."""
 
     id: int
+    profile_id: int | None
     type: SourceType
     name: str
     url: str
     enabled: bool
-
-    model_config = ConfigDict(from_attributes=True)
-
-
-class KeywordCreate(BaseModel):
-    """Схема добавления нового ключевого слова для фильтрации."""
-
-    word: str = Field(..., min_length=1, max_length=100, description="Ключевое слово или фраза")
-
-
-class KeywordOut(BaseModel):
-    """Схема отображения ключевого слова."""
-
-    id: int
-    word: str
+    consecutive_failures: int = 0
+    last_error: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -132,10 +228,13 @@ class NewsItemOut(BaseModel):
     """Схема отображения собранной новости."""
 
     id: str
+    profile_id: int | None = None
     title: str
     url: str | None
     summary: str
     source: str
+    image_url: str | None = None
+    importance_score: int | None = None
     published_at: datetime
 
     model_config = ConfigDict(from_attributes=True)

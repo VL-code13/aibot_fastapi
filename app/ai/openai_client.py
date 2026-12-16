@@ -88,18 +88,22 @@ class OpenAIGeneratorClient:
             timeout=settings.HTTP_TIMEOUT,
         )
 
-    def _build_system_prompt(self) -> str:
-        """Объединяет настраиваемый редакторский промпт с правилами защиты от Prompt Injection."""
-        base_prompt = settings.AI_SYSTEM_PROMPT.strip()
+    def _build_system_prompt(self, custom_prompt: str | None = None) -> str:
+        """Объединяет редакторский промпт (пресета или общий) с защитой от Prompt Injection."""
+        base_prompt = (custom_prompt or settings.AI_SYSTEM_PROMPT).strip()
         return f"{base_prompt}{_PROMPT_INJECTION_GUARD}"
 
-    async def generate_telegram_post(self, source_text: str) -> str:
+    async def generate_telegram_post(
+        self,
+        source_text: str,
+        system_prompt: str | None = None,
+    ) -> str:
         """Отправляет изолированный текст новости в OpenAI и возвращает готовый пост."""
         # Валидация до обращения к API: пустой текст отклоняем локально без траты токенов.
         if not source_text or not source_text.strip():
             raise AIGenerationError("Пустой текст новости: генерация невозможна")
 
-        system_prompt = self._build_system_prompt()
+        effective_system_prompt = self._build_system_prompt(custom_prompt=system_prompt)
         safe_user_prompt = wrap_untrusted_news(source_text)
 
         try:
@@ -107,7 +111,7 @@ class OpenAIGeneratorClient:
             request_kwargs: dict[str, object] = {
                 "model": self.model,
                 "messages": [
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": effective_system_prompt},
                     {"role": "user", "content": safe_user_prompt},
                 ],
                 "max_completion_tokens": settings.OPENAI_MAX_TOKENS,

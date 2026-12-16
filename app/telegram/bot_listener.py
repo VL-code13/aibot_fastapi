@@ -145,6 +145,13 @@ async def handle_command(text: str) -> str:
             return f"⛔ Источник отклонён: {first_err}"
 
         async with AsyncSessionLocal() as db:
+            dup_stmt = select(Source.id).where(
+                Source.url == validated.url,
+                Source.profile_id.is_(None),
+            )
+            if (await db.execute(dup_stmt)).scalar_one_or_none() is not None:
+                return f"ℹ️ Источник с таким URL уже существует: {validated.url}"
+
             source = Source(**validated.model_dump())
             db.add(source)
             try:

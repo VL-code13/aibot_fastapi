@@ -4,10 +4,11 @@ from datetime import UTC
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from telethon import TelegramClient
 
-from app.models import Keyword, NewsItem, Source, SourceType
-from app.news_parser.service import create_news_if_new
+from app.models import Keyword, NewsItem, Source, SourceType, TopicProfile
+from app.news_parser.service import create_news_if_new, resolve_source_filter_rules
 from app.telegram.bot import create_telegram_client
 
 
@@ -38,14 +39,16 @@ async def parse_telegram_sources(
 ) -> list[NewsItem]:
     """Собирает, фильтрует и сохраняет новые посты из всех активных Telegram-каналов."""
     sources_res = await db.execute(
-        select(Source).where(Source.type == SourceType.TG, Source.enabled.is_(True))
+        select(Source)
+        .options(selectinload(Source.profile).selectinload(TopicProfile.keywords))
+        .where(Source.type == SourceType.TG, Source.enabled.is_(True))
     )
     sources = list(sources_res.scalars().all())
     if not sources:
         return []
 
     kw_res = await db.execute(select(Keyword.word))
-    keywords = list(kw_res.scalars().all())
+    fallback_keywords = list(kw_res.scalars().all())
 
     owns_client = client is None
     tg_client = client or create_telegram_client()
@@ -56,6 +59,11 @@ async def parse_telegram_sources(
             await tg_client.connect()
 
         for source in sources:
+            rules = resolve_source_filter_rules(source, fallback_keywords)
+            if rules is None:
+                continue
+            keywords, exclude_keywords, profile_id = rules
+
             async for message in tg_client.iter_messages(source.url, limit=messages_limit):
                 raw_text = (getattr(message, "message", None) or "").strip()
                 if not raw_text:
@@ -74,6 +82,8 @@ async def parse_telegram_sources(
                     url=_build_message_url(source.url, message.id),
                     raw_text=raw_text,
                     keywords=keywords,
+                    exclude_keywords=exclude_keywords,
+                    profile_id=profile_id,
                 )
                 if news_item is not None:
                     saved_items.append(news_item)
