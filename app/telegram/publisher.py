@@ -148,3 +148,61 @@ async def publish_post_to_telegram(
     await db.commit()
     await db.refresh(post)
     return post
+
+
+async def send_post_for_moderation(
+    db: AsyncSession,
+    post: Post,
+) -> bool:
+    """Отправляет карточку сгенерированного поста администраторам на премодерацию."""
+    if post.status != PostStatus.GENERATED or not post.generated_text:
+        return False
+
+    channel = await _resolve_target_channel(db, post, explicit_channel=None)
+    header = f"📝 Пост #{post.id} на модерацию (канал: {channel}):\n\n"
+    preview_text = truncate_telegram_message(f"{header}{post.generated_text}")
+
+    if settings.TELEGRAM_DRY_RUN:
+        logger.info("[DRY RUN] Карточка модерации post_id=%s отправлена админам", post.id)
+        return True
+
+    if not settings.TG_BOT_TOKEN or not settings.TG_ADMIN_IDS:
+        logger.warning(
+            "MODERATION_REQUIRED=True, но TG_BOT_TOKEN или TG_ADMIN_IDS не заданы (post_id=%s)",
+            post.id,
+        )
+        return False
+
+    url = f"https://api.telegram.org/bot{settings.TG_BOT_TOKEN}/sendMessage"
+    inline_keyboard = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Опубликовать", "callback_data": f"approve_post:{post.id}"},
+                {"text": "🗑 Отклонить", "callback_data": f"reject_post:{post.id}"},
+            ]
+        ]
+    }
+
+    sent_any = False
+    async with httpx.AsyncClient(timeout=settings.HTTP_TIMEOUT) as http_client:
+        for admin_id in settings.TG_ADMIN_IDS:
+            try:
+                resp = await http_client.post(
+                    url,
+                    json={
+                        "chat_id": admin_id,
+                        "text": preview_text,
+                        "disable_web_page_preview": True,
+                        "reply_markup": inline_keyboard,
+                    },
+                )
+                resp.raise_for_status()
+                sent_any = True
+            except httpx.HTTPError as exc:
+                logger.error(
+                    "Ошибка отправки карточки модерации post_id=%s админу %s: %s",
+                    post.id,
+                    admin_id,
+                    exc,
+                )
+    return sent_any

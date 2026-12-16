@@ -18,7 +18,11 @@ from app.config import settings
 from app.models import NewsItem, Post, PostStatus
 from app.news_parser.sites import parse_site_sources
 from app.news_parser.telegram import parse_telegram_sources
-from app.telegram.publisher import TelegramRateLimitError, publish_post_to_telegram
+from app.telegram.publisher import (
+    TelegramRateLimitError,
+    publish_post_to_telegram,
+    send_post_for_moderation,
+)
 from celery_worker import celery_app
 
 logger = logging.getLogger(__name__)
@@ -114,6 +118,13 @@ async def _run_publish_post(post_id: int | None) -> dict[str, int | str | None]:
         if not post:
             logger.warning("Пост id=%s не найден для публикации.", post_id)
             return {"post_id": post_id, "status": "not_found"}
+
+        if settings.MODERATION_REQUIRED:
+            sent = await send_post_for_moderation(db=db, post=post)
+            return {
+                "post_id": post_id,
+                "status": "pending_moderation" if sent else "moderation_skipped",
+            }
 
         updated = await publish_post_to_telegram(db=db, post=post)
         return {"post_id": post_id, "status": str(updated.status)}

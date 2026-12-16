@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     TG_TARGET_CHANNEL: str = "@your_target_channel"
     TG_BOT_TOKEN: str = ""  # если заполнен, публикация идёт через @BotFather
     TELEGRAM_DRY_RUN: bool = False  # режим проверки конвейера без отправки в сеть
+    MODERATION_REQUIRED: bool = False  # при True посты ждут одобрения админа в боте
     # Белый список Telegram ID администраторов, которым разрешено управлять ботом через команды.
     # NoDecode отключает JSON-парсинг по умолчанию, позволяя писать в .env: 654321,123456
     TG_ADMIN_IDS: Annotated[list[int], NoDecode] = []
