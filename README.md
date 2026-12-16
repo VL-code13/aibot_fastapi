@@ -1,6 +1,6 @@
 # AI Telegram Post Generator (`aibot_fastapi`)
 
-Автоматизированный асинхронный сервис для сбора новостей из веб-источников (RSS/Atom) и Telegram-каналов, двухуровневой дедупликации (SHA-256 + семантический TF-IDF), фильтрации по языку и ключевым словам, генерации постов с помощью OpenAI API и публикации в Telegram-канал через официальный **Telegram Bot API (`@BotFather`)**.
+Автоматизированный асинхронный сервис для сбора новостей из веб-источников (RSS/Atom) и Telegram-каналов, двухуровневой дедупликации (SHA-256 + семантический TF-IDF), тематической фильтрации по пресетам (`TopicProfile`), AI-подбора новых уникальных источников, генерации постов с помощью LLM и публикации в Telegram через официальный **Telegram Bot API (`@BotFather`)**.
 
 ---
 
@@ -9,8 +9,8 @@
 ```text
 ┌───────────────────┐      HTTP / REST (X-API-Key)      ┌────────────────────────────┐
 │  Клиент / Swagger │ ────────────────────────────────► │  FastAPI (app/main.py)     │
-└───────────────────┘                                   │  • CRUD источников и слов  │
-                                                        │  • Пагинация limit/offset  │
+└───────────────────┘                                   │  • CRUD пресетов/источников│
+                                                        │  • AI-поиск (/discover)    │
 ┌───────────────────┐      Long Polling (Bot API)       │  • /api/collect/, /generate │
 │  Telegram Admin   │ ◄───────────────────────────────► └─────────────┬──────────────┘
 │ (/add_src,/add_kw)│   bot-listener (bot_listener.py)                │
@@ -32,21 +32,24 @@
                        │                                                      │
                        ▼                                                      ▼
         ┌─────────────────────────────┐                        ┌─────────────────────────────┐
-        │   PostgreSQL 16 (Async)     │                        │   Redis 7 (Result Backend)  │
+        │   PostgreSQL 16 (Async)     │                        │   Redis 7 (State & Backend) │
         │  • SQLAlchemy 2.0 + Alembic │                        │  • Состояния celery.chain   │
+        │  • Тематические пресеты     │                        │  • Сессии AI-поиска (TTL 1ч)│
         │  • Блокировка FOR UPDATE    │                        └─────────────────────────────┘
         └─────────────────────────────┘
 ```
 
 * **Работа через официального бота (`@BotFather`):** для публикации постов и интерактивного управления ботом (`/list_src`, `/add_src`, `/del_src`, `/list_kw`, `/add_kw`, `/del_kw`, `/collect`) регистрация приложения на `my.telegram.org` не требуется.
-* **Гибридный брокер задач (RabbitMQ + Redis):** RabbitMQ обеспечивает надёжную доставку задач с подтверждением после выполнения (`acks_late`), а Redis хранит промежуточные результаты цепочек `celery.chain`.
+* **Тематические пресеты (`TopicProfile`) и маршрутизация:** позволяют разделять новостные потоки по рубрикам со своими ключевыми словами, списком стоп-слов (`exclude_keywords`), индивидуальным системным промптом (`custom_prompt`), хэштегом (`hashtag`) и целевым каналом (`target_channel`).
+* **AI-поиск источников и RSS Auto-Discovery:** по текстовому описанию требований подбирает ровно $N$ уникальных рабочих источников, исключая уже добавленные и ранее просмотренные варианты (итеративные сессии в Redis), а по обычным ссылкам на сайты автоматически находит прямые URL RSS/Atom-лент.
+* **Гибридный брокер задач (RabbitMQ + Redis):** RabbitMQ обеспечивает надёжную доставку задач с подтверждением после выполнения (`acks_late`), а Redis хранит промежуточные результаты цепочек `celery.chain` и состояние сессий AI-поиска.
 * **Защита от флуд-лимитов и дублей:**
   * Ограничение скорости отправки в Telegram (`rate_limit="15/m"`) + обработка `HTTP 429 Too Many Requests` с ожиданием `Retry-After`.
-  * Блокировка строки новости в PostgreSQL (`SELECT ... FOR UPDATE`) и проверка статуса в `generate_post_for_news` исключают повторные платные вызовы OpenAI при параллельных запросах.
+  * Блокировка строки новости в PostgreSQL (`SELECT ... FOR UPDATE`) и проверка статуса в `generate_post_for_news` исключают повторные платные вызовы LLM при параллельных запросах.
   * Двухуровневый антидубль: точное совпадение SHA-256 от канонизированного URL/заголовка + семантическая фильтрация пересказов по косинусному сходству TF-IDF (`SEMANTIC_SIMILARITY_THRESHOLD`).
 * **Защита от сетевых и LLM-угроз:**
   * Потоковое скачивание RSS-лент с ограничением размера ответа (`5 МБ`) и общим дедлайном против зависаний (Slowloris).
-  * Защита от **SSRF** при добавлении источников (как через REST API, так и через команду бота `/add_src`: блокировка `localhost`, внутренних имён Docker и приватных IP).
+  * Защита от **SSRF** при добавлении источников (как через REST API и AI-поиск, так и через команду бота `/add_src`: блокировка `localhost`, внутренних имён Docker и приватных IP).
   * Защита от **Prompt Injection** и переполнения контекста при AI-генерации (обрезка до `12 000` символов, изоляция в тегах `<news_content>`).
   * Запуск Docker-контейнеров от непривилегированного пользователя `appuser` (`UID 1001`) и привязка портов БД, RabbitMQ и Redis исключительно к `127.0.0.1`.
 
@@ -57,10 +60,10 @@
 * **Web API:** FastAPI, Pydantic v2, Uvicorn
 * **База данных и миграции:** PostgreSQL 16, SQLAlchemy 2.0 (`asyncpg`), Alembic
 * **Очередь задач и планировщик:** Celery 5, Celery Beat, RabbitMQ 3, Redis 7
-* **AI-генерация:** OpenAI API (`AsyncOpenAI`, поддержка классических и reasoning-моделей)
+* **AI-генерация и поиск источников:** OpenAI-совместимый API (`AsyncOpenAI`, Structured JSON Output)
 * **Интеграция с Telegram:** Telegram Bot API (`httpx`, Long Polling), опционально Telethon (MTProto)
-* **Парсинг и фильтрация:** `httpx`, `feedparser`, `langdetect`, `scikit-learn` / TF-IDF
-* **Управление зависимостями и качество кода:** `uv`, `requirements.txt`, `pytest` (42 теста), `ruff`, `flake8`
+* **Парсинг и фильтрация:** `httpx`, `feedparser`, `beautifulsoup4`, `langdetect`, `scikit-learn` / TF-IDF
+* **Управление зависимостями и качество кода:** `uv`, `requirements.txt`, `pytest` (47 тестов), `ruff`, `flake8`
 
 ---
 
@@ -72,35 +75,57 @@ aibot_fastapi/
 ├── alembic/                     # Асинхронные миграции базы данных (Alembic)
 ├── app/
 │   ├── ai/
-│   │   ├── generator.py         # Генератор постов с блокировкой FOR UPDATE от гонок
-│   │   └── openai_client.py     # Клиент OpenAI API с защитой от Prompt Injection
+│   │   ├── discovery_session.py # Хранилище итеративных сессий AI-поиска в Redis
+│   │   ├── generator.py         # Генератор постов с учётом custom_prompt и hashtag пресета
+│   │   ├── openai_client.py     # Асинхронный клиент LLM API с защитой от Prompt Injection
+│   │   └── source_discoverer.py # AI-подбор и верификация N уникальных источников
 │   ├── api/
-│   │   ├── endpoints.py         # REST API эндпоинты (X-API-Key, пагинация limit/offset)
+│   │   ├── endpoints.py         # REST API эндпоинты (пресеты, источники, AI-поиск, посты)
 │   │   └── schemas.py           # Pydantic-схемы валидации и фильтр от SSRF
 │   ├── news_parser/
-│   │   ├── service.py           # Фильтрация (свежесть, язык, слова) и TF-IDF антидубль
+│   │   ├── rss_discovery.py     # Автообнаружение RSS/Atom-лент (BeautifulSoup + эвристики)
+│   │   ├── service.py           # Фильтрация (свежесть, язык, стоп-слова, ключи) и TF-IDF
 │   │   ├── sites.py             # Потоковый RSS/Atom парсер с лимитом 5 МБ и retry
 │   │   └── telegram.py          # Опциональный парсер публичных TG-каналов (Telethon)
 │   ├── telegram/
 │   │   ├── bot.py               # Фабрика клиента Telethon (для опционального MTProto)
 │   │   ├── bot_listener.py      # Интерактивный Telegram-бот (/add_src, /add_kw, /collect)
-│   │   └── publisher.py         # Публикация постов (Bot API / Dry Run / Telethon)
+│   │   └── publisher.py         # Публикация постов (с маршрутизацией по target_channel)
 │   ├── config.py                # Конфигурация приложения (pydantic-settings)
 │   ├── database.py              # Асинхронный движок и сессии SQLAlchemy
 │   ├── logging_config.py        # Единая настройка логирования
 │   ├── main.py                  # Точка входа FastAPI, Security Headers, /health
-│   ├── models.py                # ORM-модели: Source, Keyword, NewsItem, Post
+│   ├── models.py                # ORM-модели: TopicProfile, Source, Keyword, NewsItem, Post
 │   ├── tasks.py                 # Фоновые задачи Celery, цепочки и очистка БД по TTL
 │   └── utils.py                 # Очистка HTML, канонизация URL, SHA-256, обрезка 4096 симв.
-├── tests/                       # Модульные и интеграционные тесты (42 теста pytest)
+├── tests/                       # Модульные и интеграционные тесты (47 тестов pytest)
 ├── celery_worker.py             # Настройка Celery Worker, очередей RabbitMQ и Beat
 ├── docker-compose.yml           # Оркестрация API, БД, RabbitMQ, Redis, Worker, Beat и Bot
-├── Dockerfile                   # Образ Python 3.12 (пользователь appuser, uv + requirements.txt)
+├── Dockerfile                   # Образ приложения на Python 3.12 (пользователь appuser, uv)
 ├── Makefile                     # Команды разработки, тестирования, линтинга и экспорта
 ├── pyproject.toml               # Конфигурация проекта и зависимостей (uv / ruff)
 ├── uv.lock                      # Lock-файл точных версий пакетов для uv
 └── requirements.txt             # Актуальный список зависимостей для стандартного pip
 ```
+
+---
+
+## Тематические пресеты (`TopicProfile`) и маршрутизация источников
+
+Для разделения новостных потоков по независимым рубрикам в проекте реализованы **тематические профили (`TopicProfile`)**:
+* **Свои ключевые слова и стоп-слова (`exclude_keywords`):** каждый профиль связывается с набором разрешённых ключевых слов из общего словаря и списком стоп-слов (например, `вакансия`, `вебинар`), которые отсекают информационный шум ещё до дедупликации и обращения к нейросети.
+* **Индивидуальные правила публикации:** для профиля можно задать собственный стиль генерации (`custom_prompt`), хэштег рубрики (`hashtag`) и целевой Telegram-канал (`target_channel`).
+* **Группировка источников:** при создании источника (`POST /api/sources/`) можно указать `profile_id` — один и тот же RSS-портал или канал можно привязать к нескольким разным профилям (`uq_source_profile_url`), а парсеры будут отбирать из него новости строго по правилам соответствующего профиля.
+* **REST API управления пресетами:** `GET /api/presets/`, `POST /api/presets/`, `PATCH /api/presets/{profile_id}`, `DELETE /api/presets/{profile_id}`, а также фильтрация `GET /api/sources/?profile_id=...` и `GET /api/news/?profile_id=...`.
+
+---
+
+## AI-поиск уникальных источников и RSS Auto-Discovery
+
+Для быстрого наполнения базы качественными каналами и СМИ по текстовому описанию требований реализован модуль `app/ai/source_discoverer.py` и автоматическое обнаружение лент `app/news_parser/rss_discovery.py`:
+* **Подбор ровно $N$ новых источников (`POST /api/sources/discover`):** нейросеть подбирает кандидатов по описанию (например, *«Крупный ИТ новостной портал»*), исключая все уже добавленные в базу (в рамках выбранного `profile_id`) и ранее показанные в текущей сессии адреса.
+* **Автообнаружение и проверка работоспособности:** каждый предложенный веб-сайт автоматически проверяется через `discover_rss_feed_url` (поиск `<link rel="alternate" type="application/rss+xml">` через `BeautifulSoup` и проверка стандартных путей `/rss`, `/feed`, `/rss.xml`, `/atom.xml`) с валидацией XML-ленты, а Telegram-каналы проверяются на публичную доступность.
+* **Итеративный выбор и запуск сбора (`POST /api/sources/discover/{session_id}/commit`):** сессия хранится в Redis (`aibot:discover:{session_id}`, TTL 1 час), позволяя сохранить отмеченные кандидаты в выбранный тематический профиль (`collect_now=true` сразу запускает парсинг) или запросить следующую порцию из $N$ уникальных источников (`more=true`).
 
 ---
 
@@ -135,7 +160,7 @@ cd aibot_fastapi
 cp .env.example .env
 ```
 
-Откройте файл `.env` и заполните обязательные параметры (без кавычек и лишних пробелов в конце строк):
+Откройте файл `.env` и заполните обязательные параметры (значения записываются в одну строку, без лишних пробелов в конце):
 
 ```env
 DEBUG=True
@@ -191,7 +216,7 @@ API_SECRET_KEY=придумайте_секретный_ключ
    * Добавьте RSS-ленту: `/add_src https://habr.com/ru/rss/hubs/python/articles/ Habr Python` (проверить список: `/list_src`, удалить по ID: `/del_src 1`).
    * Добавьте ключевое слово: `/add_kw python` (проверить список: `/list_kw`, удалить: `/del_kw python`).
    * Запустите внеочередной сбор новостей: `/collect` — бот поставит фоновую задачу в RabbitMQ.
-2. **Альтернатива — добавление источника через REST API (или Swagger UI `http://localhost:8000/docs`):**
+2. **Альтернатива — добавление источника или AI-подбор через REST API (`http://localhost:8000/docs`):**
    ```bash
    curl -X POST "http://localhost:8000/api/sources/" \
      -H "Content-Type: application/json" \
@@ -203,7 +228,7 @@ API_SECRET_KEY=придумайте_секретный_ключ
        "enabled": true
      }'
    ```
-3. Через несколько секунд парсер соберёт подходящие новости, OpenAI сгенерирует пост, а бот опубликует его в ваш канал (`TG_TARGET_CHANNEL`).
+3. Через несколько секунд парсер соберёт подходящие новости, нейросеть сгенерирует пост, а бот опубликует его в ваш канал (`TG_TARGET_CHANNEL`).
 
 ---
 
@@ -246,25 +271,38 @@ uv run python -m app.telegram.bot_listener
 *(Если в `.env` задан `API_SECRET_KEY`, добавляйте заголовок `-H "X-API-Key: ваш_ключ"` ко всем `POST`/`PATCH`/`DELETE` запросам.)*
 
 ```bash
-# Просмотр собранных новостей с постраничной навигацией (limit и offset)
+# 1. Создание тематического пресета с ключевыми словами и стоп-словами
+curl -X POST "http://localhost:8000/api/presets/" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ваш_ключ" \
+  -d '{
+    "name": "ИТ и AI",
+    "keyword_ids": [1],
+    "exclude_keywords": ["вакансия", "вебинар"],
+    "hashtag": "#AI"
+  }'
+
+# 2. AI-подбор 3 уникальных ИТ-источников под заданный профиль
+curl -X POST "http://localhost:8000/api/sources/discover" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ваш_ключ" \
+  -d '{
+    "query": "Крупный ИТ новостной портал с техническими обзорами",
+    "type": "site",
+    "limit": 3,
+    "profile_id": 1
+  }'
+
+# 3. Сохранение выбранных кандидатов (индексы 0 и 2) и запуск немедленного сбора
+curl -X POST "http://localhost:8000/api/sources/discover/<session_id>/commit" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ваш_ключ" \
+  -d '{"selected_indices": [0, 2], "collect_now": true}'
+
+# 4. Просмотр собранных новостей и истории опубликованных постов
 curl -X GET "http://localhost:8000/api/news/?limit=10&offset=0"
-
-# Просмотр истории опубликованных постов
 curl -X GET "http://localhost:8000/api/posts/?status=published&limit=20&offset=0"
-
-# Журнал ошибок генерации и публикации
 curl -X GET "http://localhost:8000/api/posts/errors"
-
-# Ручной запуск сбора новостей и генерации поста
-curl -X POST "http://localhost:8000/api/collect/" \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: ваш_ключ" \
-  -d '{"target": "site"}'
-
-curl -X POST "http://localhost:8000/api/generate/" \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: ваш_ключ" \
-  -d '{}'
 ```
 
 ---
@@ -272,7 +310,7 @@ curl -X POST "http://localhost:8000/api/generate/" \
 ## Тестирование, актуализация зависимостей и контроль качества
 
 ```bash
-# Запуск линтеров (ruff, flake8) и всех 42 автотестов (pytest)
+# Запуск линтеров (ruff, flake8) и всех 47 автотестов (pytest)
 make check
 
 # Отчёт о покрытии кода тестами
@@ -282,10 +320,3 @@ make cov
 uv lock
 uv export --no-dev --no-hashes -o requirements.txt
 ```
-### Тематические пресеты (`TopicProfile`) и маршрутизация источников
-
-Для разделения новостных потоков по независимым рубрикам в проекте реализованы **тематические профили (`TopicProfile`)**:
-- **Свои ключевые слова и стоп-слова (`exclude_keywords`):** каждый профиль связывается с набором разрешённых ключевых слов из общего словаря и списком стоп-слов (например, `вакансия`, `вебинар`), которые отсекают информационный шум ещё до дедупликации и обращения к нейросети.
-- **Индивидуальные правила публикации:** для профиля можно задать собственный стиль генерации (`custom_prompt`), хэштег рубрики (`hashtag`) и целевой Telegram-канал (`target_channel`).
-- **Группировка источников:** при создании источника (`POST /api/sources/`) можно указать `profile_id` — один и тот же RSS-портал или канал можно привязать к нескольким разным профилям (`uq_source_profile_url`), а парсеры будут отбирать из него новости строго по правилам соответствующего профиля.
-- **REST API управления пресетами:** `GET /api/presets/`, `POST /api/presets/`, `PATCH /api/presets/{profile_id}`, `DELETE /api/presets/{profile_id}`, а также фильтрация `GET /api/sources/?profile_id=...` и `GET /api/news/?profile_id=...`.

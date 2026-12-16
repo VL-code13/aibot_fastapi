@@ -8,8 +8,14 @@ from fastapi.security import APIKeyHeader
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.discovery_session import (
+    DiscoverySessionState,
+    load_discovery_session,
+    save_discovery_session,
+)
 from app.ai.generator import generate_post_for_news, get_news_for_generation
-from app.ai.openai_client import OpenAIGeneratorClient
+from app.ai.openai_client import AIGenerationError, OpenAIGeneratorClient
+from app.ai.source_discoverer import AISourceDiscoverer, normalize_source_identifier
 from app.api.schemas import (
     CollectRequest,
     CollectResponse,
@@ -19,7 +25,12 @@ from app.api.schemas import (
     KeywordOut,
     NewsItemOut,
     PostOut,
+    SourceCandidateOut,
     SourceCreate,
+    SourceDiscoverCommitRequest,
+    SourceDiscoverCommitResponse,
+    SourceDiscoverRequest,
+    SourceDiscoverResponse,
     SourceOut,
     SourceUpdate,
     TopicProfileCreate,
@@ -28,7 +39,7 @@ from app.api.schemas import (
 )
 from app.config import settings
 from app.database import get_db
-from app.models import Keyword, NewsItem, Post, PostStatus, Source, TopicProfile
+from app.models import Keyword, NewsItem, Post, PostStatus, Source, SourceType, TopicProfile
 from app.tasks import collect_sites_task, collect_telegram_task
 
 # Единый роутер с префиксом /api группирует все маршруты
@@ -61,6 +72,11 @@ def verify_api_key(api_key: str | None = Security(_api_key_header)) -> None:
 def get_ai_client() -> OpenAIGeneratorClient:
     """Фабрика зависимости (Dependency Injection) для подмены AI-клиента в тестах."""
     return OpenAIGeneratorClient()
+
+
+def get_source_discoverer() -> AISourceDiscoverer:
+    """Фабрика зависимости для подбора источников через AI (удобно подменять в тестах)."""
+    return AISourceDiscoverer()
 
 
 async def _resolve_keywords_by_ids(db: AsyncSession, keyword_ids: list[int]) -> list[Keyword]:
@@ -499,3 +515,147 @@ async def generate_post_manually(
             detail=post.error_message or "Ошибка генерации поста через AI",
         )
     return post
+
+
+@router.post(
+    "/sources/discover",
+    response_model=SourceDiscoverResponse,
+    summary="Подобрать N уникальных источников через AI по текстовому описанию",
+    tags=["Sources"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def discover_sources_endpoint(
+    payload: SourceDiscoverRequest,
+    db: AsyncSession = Depends(get_db),
+    discoverer: AISourceDiscoverer = Depends(get_source_discoverer),
+) -> SourceDiscoverResponse:
+    """Подбирает до N уникальных и проверенных источников или добирает ещё N по session_id."""
+    if payload.more and payload.session_id:
+        session = await load_discovery_session(payload.session_id)
+        if not session:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Сессия поиска источников не найдена или устарела",
+            )
+    else:
+        if not payload.query or not payload.query.strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Укажите текстовое описание требований к источникам в поле query",
+            )
+        await _ensure_profile_exists(db, payload.profile_id)
+        session = DiscoverySessionState(
+            query=payload.query.strip(),
+            source_type=payload.type,
+            limit=payload.limit,
+            profile_id=payload.profile_id,
+        )
+
+    try:
+        candidates = await discoverer.discover_unique_sources(
+            db,
+            query=session.query,
+            source_type=session.source_type,
+            limit=session.limit,
+            profile_id=session.profile_id,
+            extra_excluded_urls=session.seen_urls,
+        )
+    except AIGenerationError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    session.candidates = candidates
+    session.selected_indices = []
+    for cand in candidates:
+        norm = normalize_source_identifier(cand.url, session.source_type).lower()
+        if norm not in session.seen_urls:
+            session.seen_urls.append(norm)
+
+    await save_discovery_session(session)
+
+    return SourceDiscoverResponse(
+        session_id=session.session_id,
+        query=session.query,
+        type=session.source_type,
+        limit=session.limit,
+        profile_id=session.profile_id,
+        candidates=[
+            SourceCandidateOut(
+                index=idx,
+                name=cand.name,
+                type=cand.type,
+                url=cand.url,
+                reason=cand.reason,
+                meta=cand.meta,
+            )
+            for idx, cand in enumerate(candidates)
+        ],
+    )
+
+
+@router.post(
+    "/sources/discover/{session_id}/commit",
+    response_model=SourceDiscoverCommitResponse,
+    summary="Сохранить выбранные источники из AI-сессии и опционально запустить сбор",
+    tags=["Sources"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def commit_discovered_sources(
+    session_id: str,
+    payload: SourceDiscoverCommitRequest,
+    db: AsyncSession = Depends(get_db),
+) -> SourceDiscoverCommitResponse:
+    """Добавляет отмеченные кандидаты в таблицу sources и при collect_now=True запускает парсинг."""
+    session = await load_discovery_session(session_id)
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Сессия поиска источников не найдена или устарела",
+        )
+
+    added: list[Source] = []
+    unique_indices = list(dict.fromkeys(payload.selected_indices))
+
+    for idx in unique_indices:
+        if idx < 0 or idx >= len(session.candidates):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Некорректный индекс кандидата: {idx}",
+            )
+        cand = session.candidates[idx]
+        stmt = select(Source.id).where(Source.url == cand.url)
+        if session.profile_id is None:
+            stmt = stmt.where(Source.profile_id.is_(None))
+        else:
+            stmt = stmt.where(Source.profile_id == session.profile_id)
+        if (await db.execute(stmt)).scalar_one_or_none() is not None:
+            continue
+
+        src = Source(
+            profile_id=session.profile_id,
+            type=cand.type,
+            name=cand.name,
+            url=cand.url,
+            enabled=True,
+        )
+        db.add(src)
+        added.append(src)
+
+    if added:
+        await db.commit()
+        for src in added:
+            await db.refresh(src)
+
+    task_id: str | None = None
+    if payload.collect_now:
+        if session.source_type == SourceType.SITE:
+            task = await asyncio.to_thread(collect_sites_task.delay)
+        else:
+            task = await asyncio.to_thread(collect_telegram_task.delay)
+        task_id = str(task.id)
+
+    return SourceDiscoverCommitResponse(
+        session_id=session.session_id,
+        added_sources=[SourceOut.model_validate(s) for s in added],
+        collection_queued=payload.collect_now,
+        task_id=task_id,
+    )

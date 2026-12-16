@@ -288,3 +288,80 @@ class GenerateRequest(BaseModel):
         default=None,
         description="UUID конкретной новости; если не задан, берётся последняя необработанная",
     )
+
+
+class SourceCandidateOut(BaseModel):
+    """Схема одного проверенного кандидата в источники, предложенного AI."""
+
+    index: int = Field(..., description="Порядковый индекс кандидата в текущей пачке (0..N-1)")
+    name: str
+    type: SourceType
+    url: str
+    reason: str
+    meta: str
+
+
+class SourceDiscoverRequest(BaseModel):
+    """Схема запуска новой сессии AI-поиска или запроса следующей пачки из N источников."""
+
+    query: str | None = Field(
+        default=None,
+        min_length=3,
+        max_length=1000,
+        description="Текстовое описание требований к источникам (обязательно для новой сессии)",
+    )
+    type: SourceType = Field(
+        default=SourceType.SITE,
+        description="Тип искомых источников: site (RSS-сайты) или tg (Telegram-каналы)",
+    )
+    limit: int = Field(
+        default=5,
+        ge=1,
+        le=15,
+        description="Количество (N) уникальных проверенных источников в одной выдаче",
+    )
+    profile_id: int | None = Field(
+        default=None,
+        description="ID тематического профиля, к которому будут привязаны выбранные источники",
+    )
+    session_id: str | None = Field(
+        default=None,
+        description="ID существующей сессии для получения следующей пачки (more=True)",
+    )
+    more: bool = Field(
+        default=False,
+        description="Если True и передан session_id — подобрать ещё N новых источников",
+    )
+
+
+class SourceDiscoverResponse(BaseModel):
+    """Схема ответа с пачкой из N проверенных уникальных кандидатов."""
+
+    session_id: str
+    query: str
+    type: SourceType
+    limit: int
+    profile_id: int | None
+    candidates: list[SourceCandidateOut]
+
+
+class SourceDiscoverCommitRequest(BaseModel):
+    """Схема подтверждения выбранных источников из сессии AI-поиска."""
+
+    selected_indices: list[int] = Field(
+        ...,
+        description="Список индексов (0..N-1) выбранных кандидатов для добавления в базу",
+    )
+    collect_now: bool = Field(
+        default=False,
+        description="Если True — сразу запустить фоновый сбор новостей после сохранения источников",
+    )
+
+
+class SourceDiscoverCommitResponse(BaseModel):
+    """Схема результата сохранения выбранных источников из сессии AI-поиска."""
+
+    session_id: str
+    added_sources: list[SourceOut]
+    collection_queued: bool
+    task_id: str | None = None
