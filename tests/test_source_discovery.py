@@ -4,10 +4,10 @@ import json
 
 import feedparser
 import httpx
-from app.ai.source_discoverer import AISourceDiscoverer
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.source_discoverer import AISourceDiscoverer
 from app.api.endpoints import get_source_discoverer
 from app.main import app
 from app.models import Source, SourceType, TopicProfile

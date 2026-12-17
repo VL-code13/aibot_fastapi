@@ -69,9 +69,7 @@ async def integrity_error_handler(_request: Request, _exc: IntegrityError) -> JS
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Перехватывает непредвиденные исключения, логирует стектрейс и скрывает детали от клиента."""
-    logger.exception(
-        "Необработанная ошибка при обработке %s %s: %s", request.method, request.url, exc
-    )
+    logger.exception("Необработанная ошибка при обработке %s %s", request.method, request.url)
     return JSONResponse(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"detail": "Внутренняя ошибка сервера"},
