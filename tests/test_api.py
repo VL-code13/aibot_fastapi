@@ -247,3 +247,26 @@ async def test_news_and_posts_pagination_offset(client, db_session) -> None:
     # Некорректный отрицательный offset должен отклоняться валидацией FastAPI (422)
     resp_invalid = await client.get("/api/news/?offset=-1")
     assert resp_invalid.status_code == 422
+
+
+async def test_update_keyword_patch(client: AsyncClient) -> None:
+    """Проверяет PATCH /api/keywords/{id}: нормализацию, 404, пустую строку и дубликат."""
+    kw1 = (await client.post("/api/keywords/", json={"word": "python"})).json()
+    await client.post("/api/keywords/", json={"word": "fastapi"})
+
+    # 1. Успешное обновление с нормализацией пробелов и регистра.
+    ok_resp = await client.patch(f"/api/keywords/{kw1['id']}", json={"word": "  PyTest  "})
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["word"] == "pytest"
+
+    # 2. Несуществующий ID -> 404.
+    not_found = await client.patch("/api/keywords/999999", json={"word": "django"})
+    assert not_found.status_code == 404
+
+    # 3. Пустая строка (из пробелов) -> 400.
+    empty_resp = await client.patch(f"/api/keywords/{kw1['id']}", json={"word": "   "})
+    assert empty_resp.status_code == 400
+
+    # 4. Дубликат уже существующего слова -> 400.
+    dup_resp = await client.patch(f"/api/keywords/{kw1['id']}", json={"word": "FASTAPI"})
+    assert dup_resp.status_code == 400
