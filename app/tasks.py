@@ -116,6 +116,8 @@ async def _run_publish_post(post_id: int | None) -> dict[str, int | str | None]:
             return {"post_id": post_id, "status": "not_found"}
 
         updated = await publish_post_to_telegram(db=db, post=post)
+        if settings.TELEGRAM_DRY_RUN and updated.status == PostStatus.GENERATED:
+            return {"post_id": post_id, "status": "dry_run"}
         return {"post_id": post_id, "status": str(updated.status)}
 
 

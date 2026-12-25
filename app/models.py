@@ -22,6 +22,7 @@ class PostStatus(enum.StrEnum):
 
     NEW = "new"
     GENERATED = "generated"
+    PUBLISHING = "publishing"  # промежуточный статус блокировки воркера
     PUBLISHED = "published"
     FAILED = "failed"
 

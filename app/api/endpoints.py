@@ -17,6 +17,7 @@ from app.api.schemas import (
     GenerateRequest,
     KeywordCreate,
     KeywordOut,
+    KeywordUpdate,
     NewsItemOut,
     PostOut,
     SourceCreate,
@@ -317,3 +318,36 @@ async def generate_post_manually(
             detail=post.error_message or "Ошибка генерации поста через AI",
         )
     return post
+
+
+@router.patch(
+    "/keywords/{keyword_id}",
+    response_model=KeywordOut,
+    summary="Обновить ключевое слово",
+    tags=["Keywords"],
+    dependencies=[Depends(verify_api_key)],
+)
+async def update_keyword(
+    keyword_id: int,
+    payload: KeywordUpdate,
+    db: AsyncSession = Depends(get_db),
+) -> Keyword:
+    """Нормализует новое слово в нижний регистр и обновляет запись по ID."""
+    kw = await db.get(Keyword, keyword_id)
+    if not kw:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Ключевое слово не найдено",
+        )
+
+    normalized_word = payload.word.strip().lower()
+    if not normalized_word:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Ключевое слово не может состоять только из пробелов",
+        )
+
+    kw.word = normalized_word
+    await db.commit()
+    await db.refresh(kw)
+    return kw

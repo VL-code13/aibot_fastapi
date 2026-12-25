@@ -189,3 +189,14 @@ class GenerateRequest(BaseModel):
         default=None,
         description="UUID конкретной новости; если не задан, берётся последняя необработанная",
     )
+
+
+class KeywordUpdate(BaseModel):
+    """Схема обновления существующего ключевого слова."""
+
+    word: str = Field(
+        ...,
+        min_length=1,
+        max_length=100,
+        description="Новое ключевое слово или фраза",
+    )

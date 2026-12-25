@@ -306,3 +306,99 @@ def test_publish_post_task_retries_on_rate_limit(monkeypatch) -> None:
         publish_post_task(55)
 
     assert retry_calls == [10]
+
+
+async def test_publish_post_atomic_claim_prevents_double_send(
+    db_session: AsyncSession,
+    monkeypatch,
+) -> None:
+    """Проверяет, что повторный/параллельный вызов не отправляет пост дважды."""
+    from datetime import UTC, datetime
+
+    from app.config import settings
+    from app.models import NewsItem, Post, PostStatus
+    from app.telegram.publisher import _claim_post_for_publishing, publish_post_to_telegram
+
+    monkeypatch.setattr(settings, "TELEGRAM_DRY_RUN", False)
+
+    news = NewsItem(
+        content_hash="1" * 64,
+        title="Тест атомарного захвата",
+        url="https://example.com/atomic",
+        summary="Проверка блокировки воркера",
+        source="Habr",
+        published_at=datetime.now(UTC),
+    )
+    db_session.add(news)
+    await db_session.commit()
+
+    post = Post(
+        news_id=news.id,
+        generated_text="Пост для проверки атомарного статуса PUBLISHING",
+        status=PostStatus.GENERATED,
+    )
+    db_session.add(post)
+    await db_session.commit()
+
+    tg_client = FakePublisherClient()
+
+    # Первый вызов атомарно захватывает пост и отправляет сообщение.
+    first = await publish_post_to_telegram(
+        db=db_session,
+        post=post,
+        client=tg_client,
+        target_channel="@test_channel",
+    )
+    assert first.status == PostStatus.PUBLISHED
+    assert len(tg_client.sent_messages) == 1
+
+    # Второй воркер не может повторно захватить уже опубликованный пост:
+    # атомарный UPDATE ... WHERE status = GENERATED вернёт False.
+    claimed_again = await _claim_post_for_publishing(db_session, post.id)
+    assert claimed_again is False
+    assert len(tg_client.sent_messages) == 1
+
+
+async def test_publish_post_dry_run_does_not_mark_published(
+    db_session: AsyncSession,
+    monkeypatch,
+) -> None:
+    """Проверяет, что при TELEGRAM_DRY_RUN пост остаётся GENERATED, а published_at пуст."""
+    from datetime import UTC, datetime
+
+    from app.config import settings
+    from app.models import NewsItem, Post, PostStatus
+    from app.telegram.publisher import publish_post_to_telegram
+
+    monkeypatch.setattr(settings, "TELEGRAM_DRY_RUN", True)
+
+    news = NewsItem(
+        content_hash="2" * 64,
+        title="Тест DRY RUN",
+        url="https://example.com/dry-run",
+        summary="Проверка тестового прогона",
+        source="Habr",
+        published_at=datetime.now(UTC),
+    )
+    db_session.add(news)
+    await db_session.commit()
+
+    post = Post(
+        news_id=news.id,
+        generated_text="Пост для тестового прогона DRY RUN",
+        status=PostStatus.GENERATED,
+    )
+    db_session.add(post)
+    await db_session.commit()
+
+    tg_client = FakePublisherClient()
+    result = await publish_post_to_telegram(
+        db=db_session,
+        post=post,
+        client=tg_client,
+        target_channel="@test_channel",
+    )
+
+    assert result.status == PostStatus.GENERATED
+    assert result.published_at is None
+    assert tg_client.sent_messages == []
