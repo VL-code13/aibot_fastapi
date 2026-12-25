@@ -4,6 +4,7 @@ import logging
 from datetime import UTC, datetime
 
 import httpx
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 from telethon import TelegramClient
 from telethon.errors import FloodWaitError, RPCError
@@ -38,7 +39,6 @@ def _extract_bot_api_retry_after(response: httpx.Response) -> int:
             return int(retry_after)
     except (ValueError, TypeError):
         pass
-    # Запасной вариант: пробуем стандартный HTTP-заголовок Retry-After или ставим 30 сек.
     header_val = response.headers.get("Retry-After", "")
     return int(header_val) if header_val.isdigit() else 30
 
@@ -55,8 +55,6 @@ async def _send_via_bot_api(token: str, channel: str, text: str) -> None:
                 "disable_web_page_preview": True,
             },
         )
-        # Если Telegram просит притормозить (HTTP 429), поднимаем TelegramRateLimitError
-        # до вызова raise_for_status(), чтобы сохранить точное значение retry_after.
         if response.status_code == 429:
             retry_after = _extract_bot_api_retry_after(response)
             raise TelegramRateLimitError(retry_after=retry_after)
@@ -78,11 +76,25 @@ async def _send_via_telethon(
             await tg_client.connect()
         await tg_client.send_message(channel, text)
     except FloodWaitError as exc:
-        # Telethon хранит требуемую паузу в атрибуте exc.seconds.
         raise TelegramRateLimitError(retry_after=exc.seconds) from exc
     finally:
         if owns_client and tg_client.is_connected():
             await tg_client.disconnect()
+
+
+async def _claim_post_for_publishing(db: AsyncSession, post_id: int) -> bool:
+    """Атомарно переводит пост из GENERATED в PUBLISHING.
+
+    Возвращает True только тому воркеру, который реально изменил строку,
+    исключая двойную публикацию при параллельном запуске задач.
+    """
+    result = await db.execute(
+        update(Post)
+        .where(Post.id == post_id, Post.status == PostStatus.GENERATED)
+        .values(status=PostStatus.PUBLISHING, error_message=None)
+    )
+    await db.commit()
+    return result.rowcount == 1
 
 
 async def publish_post_to_telegram(
@@ -93,7 +105,7 @@ async def publish_post_to_telegram(
 ) -> Post:
     """Отправляет пост в канал и переводит его в статус PUBLISHED или FAILED."""
     # Идемпотентность: защита от дублей в канале при повторной доставке задачи брокером.
-    if post.status == PostStatus.PUBLISHED:
+    if post.status in (PostStatus.PUBLISHED, PostStatus.PUBLISHING):
         return post
 
     if not post.generated_text or not post.generated_text.strip():
@@ -104,13 +116,24 @@ async def publish_post_to_telegram(
         return post
 
     channel = target_channel or settings.TG_TARGET_CHANNEL
+    # В режиме DRY RUN не переводим пост в PUBLISHED и не заполняем published_at,
+    # чтобы тестовый запуск не маскировался под реальную публикацию.
+    if settings.TELEGRAM_DRY_RUN:
+        logger.info("[DRY RUN] Пост post_id=%s подготовлен для %s", post.id, channel)
+        return post
+
+    # Атомарный захват поста до любого сетевого вызова в Telegram.
+    claimed = await _claim_post_for_publishing(db, post.id)
+    if not claimed:
+        logger.info("Пост post_id=%s уже в работе или опубликован, пропуск.", post.id)
+        await db.refresh(post)
+        return post
+
     # Гарантируем соблюдение лимита Telegram (4096 символов) перед отправкой любым транспортом.
     safe_text = truncate_telegram_message(post.generated_text)
 
     try:
-        if settings.TELEGRAM_DRY_RUN:
-            logger.info("[DRY RUN] Пост post_id=%s подготовлен для %s", post.id, channel)
-        elif settings.TG_BOT_TOKEN and client is None:
+        if settings.TG_BOT_TOKEN and client is None:
             await _send_via_bot_api(settings.TG_BOT_TOKEN, channel, safe_text)
         else:
             await _send_via_telethon(channel, safe_text, client=client)
@@ -119,8 +142,10 @@ async def publish_post_to_telegram(
         post.published_at = datetime.now(UTC)
         post.error_message = None
     except TelegramRateLimitError:
-        # Не помечаем пост как FAILED — пробрасываем исключение наверх,
-        # чтобы задача Celery отложила повторную публикацию через retry(countdown=...).
+        # Возвращаем статус GENERATED, чтобы при повторной попытке retry
+        # воркер снова смог атомарно захватить пост.
+        post.status = PostStatus.GENERATED
+        await db.commit()
         raise
     except (RPCError, httpx.HTTPError, OSError, ValueError) as exc:
         logger.error("Ошибка публикации post_id=%s в Telegram: %s", post.id, exc)
