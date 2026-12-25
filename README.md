@@ -41,7 +41,9 @@
 * **Работа через официального бота (`@BotFather`):** для публикации постов и интерактивного управления ботом (`/list_src`, `/add_src`, `/del_src`, `/list_kw`, `/add_kw`, `/del_kw`, `/collect`) регистрация приложения на `my.telegram.org` не требуется.
 * **Гибридный брокер задач (RabbitMQ + Redis):** RabbitMQ обеспечивает надёжную доставку задач с подтверждением после выполнения (`acks_late`), а Redis хранит промежуточные результаты цепочек `celery.chain`.
 * **Защита от флуд-лимитов и дублей:**
-  * Ограничение скорости отправки в Telegram (`rate_limit="15/m"`) + обработка `HTTP 429 Too Many Requests` с ожиданием `Retry-After`.
+  * Ограничение скорости отправки в Telegram (`rate_limit="15/m"`) + обработка `HTTP 429 Too Many Requests` / `FloodWaitError` с ожиданием `Retry-After` (при временной задержке статус поста возвращается в `GENERATED` для безопасного `retry`).
+  * Атомарный захват поста перед отправкой в Telegram: переход `GENERATED` → `PUBLISHING` одним `UPDATE ... WHERE id = :id AND status = GENERATED` гарантирует, что при параллельном запуске воркеров пост уйдёт в канал ровно один раз.
+  * Разделение `TELEGRAM_DRY_RUN` и реальной публикации: в тестовом режиме (`TELEGRAM_DRY_RUN=True`) пост остаётся в статусе `GENERATED` (`published_at=None`), а задача Celery возвращает `status="dry_run"`.
   * Блокировка строки новости в PostgreSQL (`SELECT ... FOR UPDATE`) и проверка статуса в `generate_post_for_news` исключают повторные платные вызовы OpenAI при параллельных запросах.
   * Двухуровневый антидубль: точное совпадение SHA-256 от канонизированного URL/заголовка + семантическая фильтрация пересказов по косинусному сходству TF-IDF (`SEMANTIC_SIMILARITY_THRESHOLD`).
 * **Защита от сетевых и LLM-угроз:**
@@ -60,7 +62,7 @@
 * **AI-генерация:** OpenAI API (`AsyncOpenAI`, поддержка классических и reasoning-моделей)
 * **Интеграция с Telegram:** Telegram Bot API (`httpx`, Long Polling), опционально Telethon (MTProto)
 * **Парсинг и фильтрация:** `httpx`, `feedparser`, `langdetect`, `scikit-learn` / TF-IDF
-* **Управление зависимостями и качество кода:** `uv`, `requirements.txt`, `pytest` (42 теста), `ruff`, `flake8`
+* **Управление зависимостями и качество кода:** `uv`, `requirements.txt`, `pytest` (46 тестов), `ruff`, `flake8`
 
 ---
 
@@ -84,7 +86,7 @@ aibot_fastapi/
 │   ├── telegram/
 │   │   ├── bot.py               # Фабрика клиента Telethon (для опционального MTProto)
 │   │   ├── bot_listener.py      # Интерактивный Telegram-бот (/add_src, /add_kw, /collect)
-│   │   └── publisher.py         # Публикация постов (Bot API / Dry Run / Telethon)
+│   │   └── publisher.py         # Публикация постов (атомарный publishing / Bot API / Dry Run / Telethon)
 │   ├── config.py                # Конфигурация приложения (pydantic-settings)
 │   ├── database.py              # Асинхронный движок и сессии SQLAlchemy
 │   ├── logging_config.py        # Единая настройка логирования
@@ -92,7 +94,7 @@ aibot_fastapi/
 │   ├── models.py                # ORM-модели: Source, Keyword, NewsItem, Post
 │   ├── tasks.py                 # Фоновые задачи Celery, цепочки и очистка БД по TTL
 │   └── utils.py                 # Очистка HTML, канонизация URL, SHA-256, обрезка 4096 симв.
-├── tests/                       # Модульные и интеграционные тесты (42 теста pytest)
+├── tests/                       # Модульные и интеграционные тесты (46 тестов pytest)
 ├── celery_worker.py             # Настройка Celery Worker, очередей RabbitMQ и Beat
 ├── docker-compose.yml           # Оркестрация API, БД, RabbitMQ, Redis, Worker, Beat и Bot
 ├── Dockerfile                   # Образ Python 3.12 (пользователь appuser, uv + requirements.txt)
@@ -249,6 +251,12 @@ uv run python -m app.telegram.bot_listener
 # Просмотр собранных новостей с постраничной навигацией (limit и offset)
 curl -X GET "http://localhost:8000/api/news/?limit=10&offset=0"
 
+# Редактирование ключевого слова (нормализуется в нижний регистр)
+curl -X PATCH "http://localhost:8000/api/keywords/1" \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: ваш_ключ" \
+  -d '{"word": "fastapi"}'
+
 # Просмотр истории опубликованных постов
 curl -X GET "http://localhost:8000/api/posts/?status=published&limit=20&offset=0"
 
@@ -272,7 +280,7 @@ curl -X POST "http://localhost:8000/api/generate/" \
 ## Тестирование, актуализация зависимостей и контроль качества
 
 ```bash
-# Запуск линтеров (ruff, flake8) и всех 42 автотестов (pytest)
+# Запуск линтеров (ruff, flake8) и всех 46 автотестов (pytest)
 make check
 
 # Отчёт о покрытии кода тестами
